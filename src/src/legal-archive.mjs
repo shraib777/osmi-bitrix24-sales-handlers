@@ -396,10 +396,10 @@ export class LegalArchiver {
 export function handoffTarget(item) {
   const billing = ['2417', '2419', '2421'].includes(String(item[P + 'DOCUMENT_TYPE']));
   const edo = String(item[P + 'SIGNING_CHANNEL']) === '2423';
-  const fixed = { 313:321, 319:321, 321:323, 323:325, 325:327, 329:331, 331:333, 333:335, 339:315 };
+  const fixed = { 313:321, 319:321, 321:323, 323:325, 325:327, 327:345, 329:331, 331:333, 333:335, 339:315 };
   const from = Number(item.previousStageId);
-  const target = fixed[from] || (from === 327 ? (edo ? 337 : 339) : from === 335 ? (edo ? 337 : 315) : from === 337 ? (billing ? 315 : 339) : null);
-  if (!target || (billing && [313,319,321,323,325,327,339].includes(from)) || (!billing && [329,331,333,335].includes(from))) throw new ArchiveError('INVALID_HANDOFF_ROUTE');
+  const target = fixed[from] || (from === 345 ? (edo ? 337 : 339) : from === 335 ? (edo ? 337 : 315) : from === 337 ? (billing ? 315 : 339) : null);
+  if (!target || (billing && [313,319,321,323,325,327,339,345].includes(from)) || (!billing && [329,331,333,335].includes(from))) throw new ArchiveError('INVALID_HANDOFF_ROUTE');
   return target;
 }
 const transferInput = item => sha(stable({ context:businessContext(item), sources:sourceIds(item), contractEmail:item[P+'CONTRACT_EMAIL']||'', clientProof:item[P+'CLIENT_PROOF']||'' }));
@@ -425,13 +425,13 @@ function validateTransfer(item) {
     if (!String(item[P+'CLIENT_PROOF']||'').trim()) throw new ArchiveError('HANDOFF_CLIENT_APPROVAL_MISSING');
     if (from === 323 && item[P+'CLIENT_APPROVED_KEY'] !== key) throw new ArchiveError('HANDOFF_CLIENT_APPROVAL_MISSING');
   }
-  if ([327,333,335,337,339].includes(from)) {
-    const slots = [327,339].includes(from) || (from===337 && !['2417','2419','2421'].includes(String(item[P+'DOCUMENT_TYPE']))) ? ['CONTRACT_PACKAGE'] : checkpointFor({ ...item, stageId:333 })?.sources;
+  if ([327,333,335,337,339,345].includes(from)) {
+    const slots = [327,339,345].includes(from) || (from===337 && !['2417','2419','2421'].includes(String(item[P+'DOCUMENT_TYPE']))) ? ['CONTRACT_PACKAGE'] : checkpointFor({ ...item, stageId:333 })?.sources;
     if (!slots) throw new ArchiveError('INVALID_HANDOFF_ROUTE');
     requireFiles(item,slots);
     const key=sha(stable({ sources:slots.map(s=>String(fileRefs(item[P+s])[0].id)), context:businessContext(item) }));
     if (item[P+'PACKAGE_VERSION_KEY']!==key) throw new ArchiveError('HANDOFF_PACKAGE_VERSION_CHANGED');
-    if ([335,337,339].includes(from) && item[P+'PACKAGE_APPROVED_KEY']!==key) throw new ArchiveError('HANDOFF_MANAGER_APPROVAL_MISSING');
+    if ([335,337,339,345].includes(from) && item[P+'PACKAGE_APPROVED_KEY']!==key) throw new ArchiveError('HANDOFF_MANAGER_APPROVAL_MISSING');
   }
 }
 
@@ -618,7 +618,7 @@ export class LegalProcessControls {
 
 export function buildBillingActionUrl(item,code){
  if(!/^local\.[a-zA-Z0-9._-]+$/.test(code||'')||!/^\d+$/.test(String(item.id)))return '';
- const key=item[P+'VERSION_KEY'];const ready=[2403,2405,2407,2409,2411,2415].includes(Number(item[P+'DOCUMENT_TYPE']))&&[325,327,337,339,315].includes(Number(item.stageId))&&key&&item[P+'HEAD_APPROVED_KEY']===key&&item[P+'CLIENT_APPROVED_KEY']===key;
+ const key=item[P+'VERSION_KEY'];const ready=[2403,2405,2407,2409,2411,2415].includes(Number(item[P+'DOCUMENT_TYPE']))&&[325,327,345,337,339,315].includes(Number(item.stageId))&&key&&item[P+'HEAD_APPROVED_KEY']===key&&item[P+'CLIENT_APPROVED_KEY']===key;
  return ready?`https://myosminozhka.bitrix24.ru/marketplace/view/${code}/?params[sourceId]=${item.id}`:'';
 }
 
@@ -696,8 +696,8 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
     if(!verified||!await lease.acquire())return;
     let start=0;
     for(;;){
-      const activeStages=[309,311,313,319,321,323,325,327,329,331,333,335,337,339,...(billingCode?[315]:[]),...[handoff?.stageId,review?.stageId].filter(Boolean)];
-      const priorityStages=summariesEnabled?activeStages:[...new Set([handoff?.stageId,review?.stageId,...(billingCode?[325,327,337,339,315]:[])].filter(Boolean))];
+      const activeStages=[309,311,313,319,321,323,325,327,329,331,333,335,337,339,345,...(billingCode?[315]:[]),...[handoff?.stageId,review?.stageId].filter(Boolean)];
+      const priorityStages=summariesEnabled?activeStages:[...new Set([handoff?.stageId,review?.stageId,...(billingCode?[325,327,345,337,339,315]:[])].filter(Boolean))];
       const page=await api.call('rpa.item.list',{typeId:TYPE_ID,filter:{stageId:priorityStages},start,order:{id:'ASC'}});
       if(!Array.isArray(page.result?.items))throw new ArchiveError('INVALID_HANDOFF_LIST');
       const prioritized=[...page.result.items].sort((a,b)=>(Number(b.stageId)===handoff?.stageId)-(Number(a.stageId)===handoff?.stageId));
