@@ -359,7 +359,9 @@ test('sending cannot bypass manager approval; email and paper proceed to final f
     const f=await contractSendFixture(channel);f.api.item.stageId=341;f.api.item.previousStageId=345;
     await assert.rejects(f.handoff.process(19),/HANDOFF_MANAGER_APPROVAL_MISSING/);
     assert.equal(f.api.item.stageId,341);
-    f.api.item[P+'PACKAGE_APPROVED_KEY']=f.api.item[P+'PACKAGE_VERSION_KEY'];
+    f.api.item.previousStageId=327;f.api.item.movedTime='2026-12-01T10:01:00+03:00';
+    assert.equal((await f.handoff.process(19)).target,345);
+    f.api.item.stageId=341;f.api.item.previousStageId=345;f.api.item.movedTime='2026-12-01T10:02:00+03:00';
     assert.equal((await f.handoff.process(19)).target,target);
   }
 });
@@ -370,4 +372,25 @@ test('replacement package or changed request invalidates sending approval',async
     await assert.rejects(f.handoff.process(19),/HANDOFF_PACKAGE_VERSION_CHANGED/);assert.equal(f.api.item.stageId,341);
   }
   assert.throws(()=>handoffTarget({previousStageId:345,[P+'DOCUMENT_TYPE']:'2421'}),/INVALID_HANDOFF_ROUTE/);
+});
+
+async function managerApprovedSendFixture(){
+ const f=await contractSendFixture();f.api.item.stageId=341;f.api.item.previousStageId=327;f.api.item.movedTime='2026-12-01T10:01:00+03:00';
+ await f.handoff.process(19);f.api.item.stageId=341;f.api.item.previousStageId=345;f.api.item.movedTime='2026-12-01T10:02:00+03:00';return f;
+}
+test('changed recipient or consent cannot reuse an unchanged package approval',async()=>{
+ for(const field of ['CONTRACT_EMAIL','CLIENT_PROOF']){
+  const f=await managerApprovedSendFixture();f.api.item[P+field]='Changed after manager review';
+  await assert.rejects(f.handoff.process(19),/HANDOFF_MANAGER_CONTEXT_CHANGED/);assert.equal(f.api.item.stageId,341);
+ }
+ const f=await managerApprovedSendFixture();f.api.item[P+'HANDOFF_RECEIPT_KEY']='';
+ await assert.rejects(f.handoff.process(19),/HANDOFF_MANAGER_RECEIPT_MISSING/);
+});
+test('retry after a failed sending stage update retains the original manager approval receipt',async()=>{
+ const f=await managerApprovedSendFixture(),update=f.api.updateItem.bind(f.api);let fail=true;
+ f.api.updateItem=async(id,fields)=>{if(fields.stageId===337&&fail){fail=false;throw new ArchiveError('BITRIX_TRANSPORT_ERROR');}return update(id,fields);};
+ await assert.rejects(f.handoff.process(19),/BITRIX_TRANSPORT_ERROR/);assert.equal(f.api.item.stageId,341);
+ assert.equal((await f.handoff.process(19)).target,337);
+ const receipts=[...f.api.disk.values()].filter(x=>x.NAME.startsWith('handoff-'));
+ assert.equal(receipts.length,3);
 });
