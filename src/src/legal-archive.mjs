@@ -1,3 +1,5 @@
+import {LegalPreparationWorker,LegalConversationNotifications,packagePrepared} from './legal-preparation-worker.mjs';
+import {businessError, requestIssues} from './legal-policy.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { LegalClientReview, ClientReviewError } from './legal-client-review.mjs';
 import { buildRoleSummary } from './legal-role-summary.mjs';
@@ -9,12 +11,13 @@ export const P = 'UF_RPA_57_';
 const MAX_BYTES = 20 * 1024 * 1024;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const SOURCE_FIELDS = { LEGAL_PROJECT: 'PROJECT_HISTORY', CONTRACT_PACKAGE: 'PACKAGE_HISTORY',
-  INVOICE_FILE: 'PACKAGE_HISTORY', ACT_FILE: 'PACKAGE_HISTORY', FINAL_FILES: 'PACKAGE_HISTORY' };
+  INVOICE_FILE: 'PACKAGE_HISTORY', ACT_FILE: 'PACKAGE_HISTORY', FINAL_FILES: 'PACKAGE_HISTORY', BASE_CONTRACT_FILE:'PROJECT_HISTORY', SOURCE_FILES:'PROJECT_HISTORY', EMAIL_FILES:'PACKAGE_HISTORY', EDO_FILES:'PACKAGE_HISTORY' };
 const CONTEXT_FIELDS = ['DOCUMENT_TYPE', 'OTHER_TITLE', 'COUNTERPARTY_NAME', 'CLIENT_EMAIL',
-  'REQUEST_TEXT', 'DUE_DATE', 'PROJECT_URL', 'CONTRACT_URL', 'SIGNING_CHANNEL'];
+  'REQUEST_TEXT', 'DUE_DATE', 'PROJECT_URL', 'CONTRACT_URL'];
 const SOURCE_KEYS = { LEGAL_PROJECT: 'PROJECT_SOURCE_ID', CONTRACT_PACKAGE: 'CONTRACT_SOURCE_ID',
   INVOICE_FILE: 'INVOICE_SOURCE_ID', ACT_FILE: 'ACT_SOURCE_ID' };
 const CHECKPOINTS = {
+  323: { sources: ['LEGAL_PROJECT'], targets: ['CLIENT_DOCUMENT'], key: 'VERSION_KEY' },
   321: { sources: ['LEGAL_PROJECT'], targets: ['CLIENT_DOCUMENT'], key: 'VERSION_KEY' },
   327: { sources: ['CONTRACT_PACKAGE'], targets: ['PACKAGE_DOCUMENTS'], key: 'PACKAGE_VERSION_KEY' }
 };
@@ -30,9 +33,18 @@ export function stable(value) {
 export const fileRefs = value => (Array.isArray(value) ? value : [value]).filter(x =>
   x && typeof x === 'object' && /^\d+$/.test(String(x.id)) && Number(x.id) > 0);
 export const businessContext = item => ({ ...Object.fromEntries(CONTEXT_FIELDS.map(k => [k, item[P + k] ?? null])),
-  SOURCE_FILES: fileRefs(item[P + 'SOURCE_FILES']).map(f => String(f.id)) });
+  SOURCE_FILES: fileRefs(item[P + 'SOURCE_FILES']).map(f => String(f.id)),
+  BASE_CONTRACT_FILE:fileRefs(item[P+'BASE_CONTRACT_FILE']).map(f=>String(f.id)) });
+export const packageContext = item => ({...businessContext(item),SIGNING_CHANNEL:item[P+'SIGNING_CHANNEL']??null,CONTRACT_EMAIL:item[P+'CONTRACT_EMAIL']||'',EMAIL_FILES:fileRefs(item[P+'EMAIL_FILES']).map(f=>String(f.id)),EDO_FILES:fileRefs(item[P+'EDO_FILES']).map(f=>String(f.id))});
+const checkpointContext=(item,key)=>key==='PACKAGE_VERSION_KEY'?packageContext(item):businessContext(item);
+const typeLabels={'2401':'Исходящий NDA','2403':'ДС на сроки','2405':'ДС на работы','2407':'Договор на работы','2409':'Договор на поддержку','2411':'Договор на лицензию и токены','2413':'Гарантийное письмо','2415':'Иное','2417':'Счёт','2419':'Акт','2421':'Счёт + акт'};
+export function nativeLegalContext(item){
+  const date=String(item[P+'DUE_DATE']||'').replace(/^(\d{4})-(\d{2})-(\d{2}).*$/,'$3.$2.$1');
+  const value=k=>String(item[P+k]||'');const ids=k=>fileRefs(item[P+k]).map(f=>String(f.id)).join(', ');
+  return `Тип=${typeLabels[value('DOCUMENT_TYPE')]||''} | Иное=${value('OTHER_TITLE')} | Контрагент=${value('COUNTERPARTY_NAME')} | Email=${value('CLIENT_EMAIL')} | Задача=${value('REQUEST_TEXT')} | Срок=${date} | Проект=${value('PROJECT_URL')} | Договор=${value('CONTRACT_URL')} | Основание-файл=${ids('BASE_CONTRACT_FILE')} | Файлы=${ids('SOURCE_FILES')} | Текст=${ids('LEGAL_PROJECT')}`;
+}
 const sourceIds = item => Object.fromEntries(Object.keys(SOURCE_FIELDS).map(k => [k, fileRefs(item[P + k]).map(f => String(f.id))]));
-const fingerprint = item => sha(stable({ context: businessContext(item), sources: sourceIds(item), stage: Number(item.stageId) }));
+const fingerprint = item => sha(stable({ context: packageContext(item), sources: sourceIds(item), stage: Number(item.stageId) }));
 const observation = item => sha(stable({ input: fingerprint(item),
   histories: ['PROJECT_HISTORY', 'PACKAGE_HISTORY'].map(k => fileRefs(item[P + k]).map(f => String(f.id))),
   snapshots: ['CLIENT_DOCUMENT', 'PACKAGE_DOCUMENTS', 'SNAPSHOT_INVOICE', 'SNAPSHOT_ACT'].map(k => fileRefs(item[P + k]).map(f => String(f.id))),
@@ -310,7 +322,7 @@ export class LegalArchiver {
   async checkpoint(item, folder, spec, records) {
     const refs = spec.sources.map(s => fileRefs(item[P + s]));
     if (refs.some(x => x.length !== 1)) return;
-    const key = sha(stable({ sources: refs.map(x => String(x[0].id)), context: businessContext(item) }));
+    const key = sha(stable({ sources: refs.map(x => String(x[0].id)), context: checkpointContext(item,spec.key) }));
     const name = `checkpoint-${spec.key}-${key}.json`;
     const matches = (state, cp) => cp && cp.key === key && cp.typeId === TYPE_ID && String(cp.itemId) === String(item.id) &&
       spec.targets.every((target, i) => fileRefs(state[P + target]).length === 1 && String(fileRefs(state[P + target])[0]?.id) === String(cp.targetIds[i]));
@@ -324,7 +336,7 @@ export class LegalArchiver {
       if (copy) { saved = copy; checkpoint = await this.store.readJson(copy); }
     }
     const bindingsMatch = spec.sources.every((s, i) => String(item[P + SOURCE_KEYS[s]]) === String(refs[i][0].id));
-    if (item[P + spec.key] === key && matches(item, checkpoint) && bindingsMatch) return;
+    if (item[P + spec.key] === key && matches(item, checkpoint) && bindingsMatch){if(spec.key==='VERSION_KEY'&&item[P+'PROJECT_CONTEXT']!==nativeLegalContext(item))await this.writeItem(item.id,{[P+'PROJECT_CONTEXT']:nativeLegalContext(item)});return;}
     const current = await this.api.getItem(item.id);
     if (fingerprint(current) !== fingerprint(item)) throw new ArchiveError('ITEM_CHANGED_DURING_CAPTURE');
     if (!matches(current, checkpoint)) {
@@ -351,7 +363,7 @@ export class LegalArchiver {
       targetIds.push(String(copied[0].id));
     }
     checkpoint = { schema: 1, typeId: TYPE_ID, itemId: item.id, key, sourceIds: refs.map(x => String(x[0].id)),
-      targetIds, context: businessContext(item) };
+      targetIds, context: checkpointContext(item,spec.key) };
     let receiptName = name;
     if (saved && stable(await this.store.readJson(saved)) !== stable(checkpoint)) {
       receiptName = copyName(targetIds);
@@ -362,6 +374,7 @@ export class LegalArchiver {
     const final = await this.api.getItem(item.id);
     if (fingerprint(final) !== fingerprint(item) || !matches(final, checkpoint)) throw new ArchiveError('ITEM_CHANGED_DURING_CAPTURE');
     const fields = { [P + spec.key]: key };
+    if(spec.key==='VERSION_KEY')fields[P+'PROJECT_CONTEXT']=nativeLegalContext(item);
     spec.sources.forEach((s, i) => { fields[P + SOURCE_KEYS[s]] = String(refs[i][0].id); });
     await this.writeItem(item.id, fields);
   }
@@ -396,13 +409,13 @@ export class LegalArchiver {
 export function handoffTarget(item) {
   const billing = ['2417', '2419', '2421'].includes(String(item[P + 'DOCUMENT_TYPE']));
   const edo = String(item[P + 'SIGNING_CHANNEL']) === '2423';
-  const fixed = { 313:321, 319:321, 321:323, 323:325, 325:327, 327:345, 329:331, 331:333, 333:335, 339:315 };
+  const fixed = { 313:323, 319:323, 321:325, 323:321, 325:327, 327:345, 329:331, 331:333, 333:335, 339:315 };
   const from = Number(item.previousStageId);
   const target = fixed[from] || (from === 345 ? (edo ? 337 : 339) : from === 335 ? (edo ? 337 : 315) : from === 337 ? (billing ? 315 : 339) : null);
   if (!target || (billing && [313,319,321,323,325,327,339,345].includes(from)) || (!billing && [329,331,333,335].includes(from))) throw new ArchiveError('INVALID_HANDOFF_ROUTE');
   return target;
 }
-const transferInput = item => sha(stable({ context:businessContext(item), sources:sourceIds(item), contractEmail:item[P+'CONTRACT_EMAIL']||'', clientProof:item[P+'CLIENT_PROOF']||'' }));
+const transferInput = item => sha(stable({ context:packageContext(item), sources:sourceIds(item), contractEmail:item[P+'CONTRACT_EMAIL']||'', clientProof:item[P+'CLIENT_PROOF']||'' }));
 function transferSpec(item) {
   const from = Number(item.previousStageId);
   if ([313,319].includes(from)) return CHECKPOINTS[321];
@@ -417,19 +430,21 @@ function validateTransfer(item) {
   const from = Number(item.previousStageId);
   const spec = transferSpec(item);
   if (spec) requireFiles(item,spec.sources);
+  if ([313,319].includes(from)&&requestIssues(item).length)throw new ArchiveError('REQUEST_DATA_INCOMPLETE');
+  if ([325,331].includes(from)&&!['2423','2425','2427'].includes(String(item[P+'SIGNING_CHANNEL'])))throw new ArchiveError('SIGNING_CHANNEL_REQUIRED');
   if (from === 339) requireFiles(item,['FINAL_FILES']);
   if ([321,323].includes(from)) {
     requireFiles(item,['LEGAL_PROJECT','CLIENT_DOCUMENT']);
     const key = sha(stable({ sources:[String(fileRefs(item[P+'LEGAL_PROJECT'])[0].id)], context:businessContext(item) }));
     if (item[P+'VERSION_KEY'] !== key || String(item[P+'PROJECT_SOURCE_ID']) !== String(fileRefs(item[P+'LEGAL_PROJECT'])[0].id)) throw new ArchiveError('HANDOFF_PROJECT_VERSION_CHANGED');
-    if (!String(item[P+'CLIENT_PROOF']||'').trim()) throw new ArchiveError('HANDOFF_CLIENT_APPROVAL_MISSING');
-    if (from === 323 && item[P+'CLIENT_APPROVED_KEY'] !== key) throw new ArchiveError('HANDOFF_CLIENT_APPROVAL_MISSING');
+    if (from===321 && !String(item[P+'CLIENT_PROOF']||'').trim()) throw new ArchiveError('HANDOFF_CLIENT_APPROVAL_MISSING');
+    if (from === 321 && item[P+'HEAD_APPROVED_KEY'] !== key) throw new ArchiveError('HANDOFF_HEAD_APPROVAL_MISSING');
   }
   if ([327,333,335,337,339,345].includes(from)) {
     const slots = [327,339,345].includes(from) || (from===337 && !['2417','2419','2421'].includes(String(item[P+'DOCUMENT_TYPE']))) ? ['CONTRACT_PACKAGE'] : checkpointFor({ ...item, stageId:333 })?.sources;
     if (!slots) throw new ArchiveError('INVALID_HANDOFF_ROUTE');
     requireFiles(item,slots);
-    const key=sha(stable({ sources:slots.map(s=>String(fileRefs(item[P+s])[0].id)), context:businessContext(item) }));
+    const key=sha(stable({ sources:slots.map(s=>String(fileRefs(item[P+s])[0].id)), context:packageContext(item) }));
     if (item[P+'PACKAGE_VERSION_KEY']!==key) throw new ArchiveError('HANDOFF_PACKAGE_VERSION_CHANGED');
     if ([335,337,339,345].includes(from) && item[P+'PACKAGE_APPROVED_KEY']!==key) throw new ArchiveError('HANDOFF_MANAGER_APPROVAL_MISSING');
   }
@@ -456,17 +471,29 @@ export class LegalRoleSummaries {
 // this automatic stage; the next human task is created only after verified
 // archival, an immutable transfer receipt, and the recipient's summary exist.
 export class LegalHandoff {
-  constructor(api,store,lease,archiver,controls,summaries,{stageId}={}) {
+  constructor(api,store,lease,archiver,controls,summaries,{stageId,requirePrepared=false,businessReturns=false}={}) {
     if(!Number.isInteger(stageId)||stageId<1)throw new ArchiveError('INVALID_HANDOFF_STAGE');
-    Object.assign(this,{api,store,lease,archiver,controls,summaries,stageId});
+    Object.assign(this,{api,store,lease,archiver,controls,summaries,stageId,requirePrepared,businessReturns});
   }
-  async process(itemId) {
+  async process(itemId){
+    try{return await this.perform(itemId);}catch(error){
+      if(!this.businessReturns||!(error instanceof ArchiveError))throw error;
+      const current=await this.api.getItem(itemId),from=Number(current.previousStageId),billing=['2417','2419','2421'].includes(String(current[P+'DOCUMENT_TYPE']));
+      const target=({HANDOFF_REQUIRED_FILE_MISSING:from,SIGNING_CHANNEL_REQUIRED:from,REQUEST_DATA_INCOMPLETE:from,HANDOFF_CLIENT_APPROVAL_MISSING:321,HANDOFF_HEAD_APPROVAL_MISSING:323,HANDOFF_PROJECT_VERSION_CHANGED:String(current[P+'DOCUMENT_TYPE'])==='2415'?313:319,HANDOFF_PACKAGE_VERSION_CHANGED:billing?331:325,HANDOFF_MANAGER_APPROVAL_MISSING:billing?333:327,HANDOFF_MANAGER_CONTEXT_CHANGED:billing?331:325,HANDOFF_MANAGER_RECEIPT_MISSING:billing?333:327,OUTGOING_VARIANTS_REQUIRED:billing?331:325})[error.code];
+      if(!target||Number(current.stageId)!==this.stageId)throw error;
+      await this.controls.reportError(itemId,error);await this.controls.cancel(itemId,{dryRun:false});
+      const check=await this.api.getItem(itemId);if(Number(check.stageId)===317)return{cancelled:true};if(Number(check.stageId)!==this.stageId||Number(check.previousStageId)!==from)throw new ArchiveError('ITEM_CHANGED_DURING_CAPTURE');
+      await this.lease.assert();await this.api.updateItem(itemId,{stageId:target});return{returned:true,from,target};
+    }
+  }
+  async perform(itemId) {
     let item=await this.api.getItem(itemId);
     if(Number(item.stageId)!==this.stageId)return {skipped:true};
     const target=handoffTarget(item), from=Number(item.previousStageId), input=transferInput(item);
     const moved=String(item.movedTime||'');
     if(!moved)throw new ArchiveError('HANDOFF_TIME_MISSING');
     validateTransfer(item);
+    if(this.requirePrepared&&[325,331,327,333,335,345].includes(from)&&!packagePrepared(item))throw new ArchiveError('OUTGOING_VARIANTS_REQUIRED');
     let managerApprovalReceipt;
     if(from===345){
       const folder=await this.store.folder(itemId);
@@ -551,7 +578,7 @@ export class LegalProcessControls {
     const signature = sha(stable({ code, input: fingerprint(item) }));
     const previous = String(item[P + 'TECH_ERROR_KEY'] || '');
     let event = previous.startsWith(signature + ':') ? previous : `${signature}:${randomUUID()}:new`;
-    const message = `Техническая ошибка автоматизации (${code}). Обработка будет повторена автоматически. Если ошибка сохраняется, обратитесь к администратору.`;
+    const message = businessError(code,item);
     if (item[P + 'TECH_ERROR'] !== message || previous !== event) {
       await this.api.updateItem(itemId, { [P + 'TECH_ERROR']: message, [P + 'TECH_ERROR_KEY']: event });
     }
@@ -567,14 +594,14 @@ export class LegalProcessControls {
       for (const userId of new Set([1, authorId].filter(id => Number.isInteger(id) && id > 0))) {
         await this.lease.assert();
         await this.api.call('im.notify.system.add', { USER_ID: userId,
-          MESSAGE: `Ошибка автоматизации заявки №${itemId}: ${code}. [URL=https://myosminozhka.bitrix24.ru/rpa/item/57/${itemId}/]Открыть заявку[/URL]` });
+          MESSAGE: `Заявка №${itemId}: ${message} [URL=https://myosminozhka.bitrix24.ru/rpa/item/57/${itemId}/]Открыть заявку[/URL]` });
       }
     }
   }
   async recover(itemId) {
     const item = await this.api.getItem(itemId);
     if (!item[P + 'TECH_ERROR_KEY'] && !item[P + 'TECH_ERROR']) return;
-    await this.commentOnce(itemId, `[legal-recovered:${sha(String(item[P + 'TECH_ERROR_KEY']))}]`, 'Обработка автоматизации восстановлена. Техническая ошибка снята.');
+    await this.commentOnce(itemId, `[legal-recovered:${sha(String(item[P + 'TECH_ERROR_KEY']))}]`, 'Документ обработан. Работа по заявке продолжается.');
     await this.lease.assert();
     await this.api.updateItem(itemId, { [P + 'TECH_ERROR']: '', [P + 'TECH_ERROR_KEY']: '' });
   }
@@ -661,7 +688,10 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
   const billingLink=async item=>{if(!billingCode)return;const url=buildBillingActionUrl(item,billingCode);if((item[P+'BILLING_ACTION_URL']||'')!==url){await lease.assert();await api.updateItem(item.id,{[P+'BILLING_ACTION_URL']:url});}};
   const handoffEnabled = env.LEGAL_HANDOFF_ENABLED === 'true';
   const summaries = summariesEnabled ? new LegalRoleSummaries(api,lease,controls) : null;
-  const handoff = handoffEnabled ? new LegalHandoff(api,store,lease,archiver,controls,summaries,{stageId:Number(env.LEGAL_HANDOFF_STAGE_ID)}) : null;
+  const prepEnabled=env.LEGAL_DOCUMENT_PREP_ENABLED==='true';
+  const preparation=prepEnabled?new LegalPreparationWorker(api,store,lease,{stampId:env.LEGAL_STAMP_FILE_ID,signatureId:env.LEGAL_SIGNATURE_FILE_ID,stampHash:env.LEGAL_STAMP_SHA256,signatureHash:env.LEGAL_SIGNATURE_SHA256,loBin:env.LEGAL_SOFFICE_BIN||`${process.cwd()}/.legal-libreoffice/soffice`}):null;
+  const conversations=env.LEGAL_COMMENT_NOTIFICATIONS_ENABLED==='true'?new LegalConversationNotifications(api,lease,controls):null;
+  const handoff = handoffEnabled ? new LegalHandoff(api,store,lease,archiver,controls,summaries,{stageId:Number(env.LEGAL_HANDOFF_STAGE_ID),requirePrepared:prepEnabled,businessReturns:true}) : null;
   if(handoffEnabled&&!cancellationEnabled)throw new ArchiveError('HANDOFF_REQUIRES_CANCELLATION');
   const allow = new Set((env.LEGAL_ARCHIVE_ALLOWED_ITEM_IDS || '').split(',').filter(Boolean));
   const pollMs = Math.max(30000, Number(env.LEGAL_ARCHIVE_POLL_MS || 60000));
@@ -697,9 +727,10 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
             if (cancellationEnabled) await controls.cancel(item.id, { dryRun: false });
             const current=await api.getItem(item.id);
             if((handoff && Number(current.stageId)===handoff.stageId)||(review&&Number(current.stageId)===review.stageId))return;
-            await archiver.process(current);
+            if(preparation)await preparation.process(item.id);
+            if(conversations)await conversations.process(item.id);
+            await archiver.process(await api.getItem(item.id));
             await billingLink(await api.getItem(item.id));
-            if (feedbackEnabled) await controls.recover(item.id);
             if(summariesEnabled && ![315,317].includes(Number(current.stageId)))await summaries.update(item.id);
           });
           processed++;
@@ -718,7 +749,7 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
     let start=0;
     for(;;){
       const activeStages=[309,311,313,319,321,323,325,327,329,331,333,335,337,339,345,...(billingCode?[315]:[]),...[handoff?.stageId,review?.stageId].filter(Boolean)];
-      const priorityStages=summariesEnabled?activeStages:[...new Set([handoff?.stageId,review?.stageId,...(billingCode?[325,327,345,337,339,315]:[])].filter(Boolean))];
+      const priorityStages=(summariesEnabled||conversations)?activeStages:[...new Set([handoff?.stageId,review?.stageId,...(preparation?[325,331]:[]),...(billingCode?[325,327,345,337,339,315]:[])].filter(Boolean))];
       const page=await api.call('rpa.item.list',{typeId:TYPE_ID,filter:{stageId:priorityStages},start,order:{id:'ASC'}});
       if(!Array.isArray(page.result?.items))throw new ArchiveError('INVALID_HANDOFF_LIST');
       const prioritized=[...page.result.items].sort((a,b)=>(Number(b.stageId)===handoff?.stageId)-(Number(a.stageId)===handoff?.stageId));
@@ -728,9 +759,9 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
         if(!activeStages.includes(Number(item.stageId)))continue;
         if(allow.size&&!allow.has(String(item.id)))continue;
         try{
-          if(review&&Number(item.stageId)===review.stageId){const result=await locked(item.id,()=>review.process(item.id));if(result.transferred)log({event:'client_review_complete',itemId:item.id,target:result.target,manual:result.manual,changes:result.changes});}
-          else if(handoff&&Number(item.stageId)===handoff.stageId){const result=await locked(item.id,()=>handoff.process(item.id));if(result.transferred){await billingLink(await api.getItem(item.id));log({event:'handoff_complete',itemId:item.id,from:result.from,target:result.target,files:result.files});}}
-          else if(billingCode)await locked(item.id,()=>billingLink(item));
+          if(review&&Number(item.stageId)===review.stageId){const result=await locked(item.id,()=>review.process(item.id));if(result.transferred){if(feedbackEnabled)await controls.recover(item.id);log({event:'client_review_complete',itemId:item.id,target:result.target,manual:result.manual,changes:result.changes});}}
+          else if(handoff&&Number(item.stageId)===handoff.stageId){const result=await locked(item.id,()=>handoff.process(item.id));if(result.returned)log({event:'business_return',itemId:item.id,from:result.from,target:result.target});if(result.transferred){await billingLink(await api.getItem(item.id));log({event:'handoff_complete',itemId:item.id,from:result.from,target:result.target,files:result.files});}}
+          else await locked(item.id,async()=>{if(preparation)await preparation.process(item.id);if(conversations)await conversations.process(item.id);if(billingCode)await billingLink(await api.getItem(item.id));});
           if(summariesEnabled&&!String(item[P+'ROLE_SUMMARY']||'').startsWith(buildRoleSummary(item).text.split('\n')[0]+'\n'))await locked(item.id,()=>summaries.update(item.id));
         }
         catch(error){await report(item.id,error);}

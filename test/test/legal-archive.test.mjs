@@ -6,7 +6,7 @@ import { ArchiveError, DiskStore, DiskLease, LegalArchiver, P, sha, stable,
 class MemoryBitrix {
   constructor() {
     this.disk = new Map(); this.data = new Map(); this.rpaData = new Map(); this.ids = 100; this.calls = []; this.downloads = 0;
-    this.item = { id: 19, stageId: 321, [P + 'DOCUMENT_TYPE']: '2415', [P + 'REQUEST_TEXT']: 'Synthetic' };
+    this.item = { id: 19, stageId: 321, [P + 'DOCUMENT_TYPE']: '2415', [P + 'REQUEST_TEXT']: 'Synthetic',[P+'COUNTERPARTY_NAME']:'Synthetic Ltd',[P+'CLIENT_EMAIL']:'client@example.test',[P+'OTHER_TITLE']:'Synthetic document' };
     this.disk.set('99', { ID: '99', NAME: 'OSMI Legal RPA 57 - development archive', TYPE: 'folder', PARENT_ID: '1', STORAGE_ID: '1', DELETED_TYPE: '0' });
     this.failAfter = null; this.corruptSnapshots = false; this.onDownload = null; this.onUpdate = null;
   }
@@ -80,18 +80,18 @@ async function transferFixture() {
 test('handoff stores immutable document and recipient summary before the next native task',async()=>{
   const f=await transferFixture();
   const result=await f.handoff.process(19);
-  assert.equal(result.target,321);assert.equal(f.api.item.stageId,321);
+  assert.equal(result.target,323);assert.equal(f.api.item.stageId,323);
   const receipt=[...f.api.disk.values()].find(x=>x.NAME.startsWith('handoff-'));
   assert.ok(receipt);assert.ok(f.api.item[P+'VERSION_KEY']);
   assert.equal((await f.store.readJson(receipt)).transferredBy,579);
-  const move=f.api.calls.findIndex(c=>c.method==='rpa.item.update'&&c.params.fields.stageId===321);
-  assert.ok(f.api.calls.slice(0,move).some(c=>c.method==='rpa.item.update'&&c.params.fields[P+'ROLE_SUMMARY']?.includes('Менеджер: согласие клиента')));
+  const move=f.api.calls.findIndex(c=>c.method==='rpa.item.update'&&c.params.fields.stageId===323);
+  assert.ok(f.api.calls.slice(0,move).some(c=>c.method==='rpa.item.update'&&c.params.fields[P+'ROLE_SUMMARY']?.includes('Руководитель менеджера')));
   assert.equal(f.api.item[P+'HANDOFF_RECEIPT_KEY'],result.receipt);
 });
 test('disabling role summaries retains archive-before-handoff without summary writes',async()=>{
   const f=await transferFixture();f.handoff.summaries=null;
   const result=await f.handoff.process(19);
-  assert.equal(result.transferred,true);assert.equal(f.api.item.stageId,321);
+  assert.equal(result.transferred,true);assert.equal(f.api.item.stageId,323);
   assert.ok(f.api.item[P+'VERSION_KEY']);assert.ok(f.api.item[P+'HANDOFF_RECEIPT_KEY']);
   assert.equal(f.api.item[P+'PROJECT_HISTORY'].length,1);
   assert.ok(!f.api.calls.some(c=>c.method==='rpa.item.update'&&Object.keys(c.params.fields).some(k=>k.includes('ROLE_SUMMARY'))));
@@ -130,7 +130,7 @@ test('client approval cannot be carried to a different source version',async()=>
 });
 test('billing handoff requires both invoice and act and preserves both snapshots',async()=>{
   const f=await transferFixture();delete f.api.item[P+'LEGAL_PROJECT'];
-  f.api.item[P+'DOCUMENT_TYPE']='2421';f.api.item.previousStageId=331;
+  f.api.item[P+'DOCUMENT_TYPE']='2421';f.api.item[P+'SIGNING_CHANNEL']='2425';f.api.item.previousStageId=331;
   f.api.attach('INVOICE_FILE','Invoice');
   await assert.rejects(f.handoff.process(19),/HANDOFF_REQUIRED_FILE_MISSING/);
   f.api.attach('ACT_FILE','Act');
@@ -152,7 +152,7 @@ test('lost successful stage-change response reconciles without duplicate handoff
 });
 test('handoff routing keeps manager, head, Anna and GD decisions separate',()=>{
   const base={ [P+'DOCUMENT_TYPE']:'2415',[P+'SIGNING_CHANNEL']:'2423'};
-  for(const[from,to]of [[313,321],[319,321],[321,323],[323,325],[325,327],[327,345],[345,337],[337,339],[339,315]])assert.equal(handoffTarget({...base,previousStageId:from}),to);
+  for(const[from,to]of [[313,323],[319,323],[321,325],[323,321],[325,327],[327,345],[345,337],[337,339],[339,315]])assert.equal(handoffTarget({...base,previousStageId:from}),to);
   const billing={...base,[P+'DOCUMENT_TYPE']:'2421'};
   for(const[from,to]of [[329,331],[331,333],[333,335],[335,337],[337,315]])assert.equal(handoffTarget({...billing,previousStageId:from}),to);
   assert.equal(handoffTarget({...billing,previousStageId:335,[P+'SIGNING_CHANNEL']:'2425'}),315);
@@ -235,7 +235,7 @@ test('corrupted snapshot cannot publish a ready version', async () => {
 });
 test('context change including source attachments creates a new version', async () => {
   const f = await fixture(); await f.process(); const before = f.api.item[P + 'VERSION_KEY'];
-  f.api.item[P + 'SOURCE_FILES'] = [{ id: '999' }]; await f.process();
+  f.api.attach('SOURCE_FILES','Initial attachment'); await f.process();
   assert.notEqual(f.api.item[P + 'VERSION_KEY'], before);
 });
 test('return to an earlier context keeps both immutable receipts and survives restart', async () => {
@@ -381,7 +381,7 @@ async function managerApprovedSendFixture(){
 test('changed recipient or consent cannot reuse an unchanged package approval',async()=>{
  for(const field of ['CONTRACT_EMAIL','CLIENT_PROOF']){
   const f=await managerApprovedSendFixture();f.api.item[P+field]='Changed after manager review';
-  await assert.rejects(f.handoff.process(19),/HANDOFF_MANAGER_CONTEXT_CHANGED/);assert.equal(f.api.item.stageId,341);
+  await assert.rejects(f.handoff.process(19),/HANDOFF_(MANAGER_CONTEXT|PACKAGE_VERSION)_CHANGED/);assert.equal(f.api.item.stageId,341);
  }
  const f=await managerApprovedSendFixture();f.api.item[P+'HANDOFF_RECEIPT_KEY']='';
  await assert.rejects(f.handoff.process(19),/HANDOFF_MANAGER_RECEIPT_MISSING/);
@@ -393,4 +393,31 @@ test('retry after a failed sending stage update retains the original manager app
  assert.equal((await f.handoff.process(19)).target,337);
  const receipts=[...f.api.disk.values()].filter(x=>x.NAME.startsWith('handoff-'));
  assert.equal(receipts.length,3);
+});
+
+test('head approves the lawyer version before client submission, late logistics do not reset legal approval',async()=>{
+ const f=await transferFixture();assert.equal((await f.handoff.process(19)).target,323);
+ const key=f.api.item[P+'VERSION_KEY'];assert.ok(key);
+ f.api.item.stageId=341;f.api.item.previousStageId=323;f.api.item.movedTime='2026-12-01T10:01:00+03:00';
+ assert.equal((await f.handoff.process(19)).target,321);assert.equal(f.api.item[P+'HEAD_APPROVED_KEY'],key);
+ f.api.item.stageId=341;f.api.item.previousStageId=321;f.api.item.movedTime='2026-12-01T10:02:00+03:00';
+ await assert.rejects(f.handoff.process(19),/HANDOFF_CLIENT_APPROVAL_MISSING/);
+ f.api.item[P+'CLIENT_PROOF']='Client explicitly agreed to this version by email';
+ assert.equal((await f.handoff.process(19)).target,325);assert.equal(f.api.item[P+'CLIENT_APPROVED_KEY'],key);
+ f.api.item[P+'SIGNING_CHANNEL']='2423';await f.process();
+ assert.equal(f.api.item[P+'VERSION_KEY'],key);assert.equal(f.api.item[P+'HEAD_APPROVED_KEY'],key);assert.equal(f.api.item[P+'CLIENT_APPROVED_KEY'],key);
+});
+test('client submission cannot bypass the structural head approval',async()=>{
+ const f=await transferFixture();await f.handoff.process(19);f.api.item.stageId=341;f.api.item.previousStageId=321;f.api.item[P+'CLIENT_PROOF']='Agreed';
+ await assert.rejects(f.handoff.process(19),/HANDOFF_HEAD_APPROVAL_MISSING/);
+});
+test('replacing base contract invalidates the version even when the draft text is unchanged',async()=>{
+ const f=await fixture();f.api.attach('BASE_CONTRACT_FILE','First base contract');await f.process();const key=f.api.item[P+'VERSION_KEY'];f.api.item[P+'HEAD_APPROVED_KEY']=key;f.api.attach('BASE_CONTRACT_FILE','Replaced base contract');await f.process();assert.notEqual(f.api.item[P+'VERSION_KEY'],key);assert.equal(f.api.item[P+'HEAD_APPROVED_KEY'],'');
+});
+
+test('missing act returns to Anna with a business instruction instead of trapping the request in archiving',async()=>{
+ const f=await transferFixture();f.handoff.businessReturns=true;f.controls.reportError=async(id,error)=>{f.api.item[P+'TECH_ERROR']='Приложите и счёт, и акт.';};f.api.item[P+'DOCUMENT_TYPE']='2421';f.api.item[P+'SIGNING_CHANNEL']='2425';f.api.item.previousStageId=331;f.api.attach('INVOICE_FILE','invoice');const r=await f.handoff.process(19);assert.equal(r.returned,true);assert.equal(f.api.item.stageId,331);assert.match(f.api.item[P+'TECH_ERROR'],/счёт, и акт/);assert.ok(!f.api.item[P+'PACKAGE_VERSION_KEY']);
+});
+test('clicking ready before automatic PDF generation returns to preparation, never creates a checking or sending task',async()=>{
+ const f=await contractSendFixture();f.handoff.requirePrepared=true;f.handoff.businessReturns=true;f.controls.reportError=async()=>{};f.api.item.stageId=341;f.api.item.previousStageId=325;const r=await f.handoff.process(19);assert.equal(r.returned,true);assert.equal(r.target,325);assert.equal(f.api.item.stageId,325);
 });

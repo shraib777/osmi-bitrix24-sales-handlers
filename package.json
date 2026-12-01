@@ -6,13 +6,18 @@
   "scripts": {
     "start": "node src/server.mjs",
     "dev": "node --watch src/server.mjs",
-    "test": "node --test"
+    "test": "node --test",
+    "postinstall": "bash scripts/install-legal-converter.sh"
   },
   "dependencies": {
+    "@napi-rs/canvas": "^0.1.80",
     "diff": "9.0.0",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "jszip": "3.10.2",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^5.4.624",
+    "pngjs": "^7.0.0",
     "xml-js": "1.6.11"
   }
 }

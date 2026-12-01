@@ -1,0 +1,18 @@
+export const P='UF_RPA_57_';
+const refs=v=>(Array.isArray(v)?v:[v]).filter(x=>x&&typeof x==='object'&&Number(x.id)>0);
+export const isBilling=item=>['2417','2419','2421'].includes(String(item[P+'DOCUMENT_TYPE']));
+export const validEmail=value=>/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(String(value||'').trim());
+export function requestIssues(item){
+ const issues=[];
+ for(const [key,label]of [['DOCUMENT_TYPE','Выберите тип документа.'],['COUNTERPARTY_NAME','Укажите название юридического лица контрагента.'],['REQUEST_TEXT','Опишите задачу и необходимые бизнес-условия.']])if(!String(item[P+key]||'').trim())issues.push(label);
+ if(!validEmail(item[P+'CLIENT_EMAIL']))issues.push('Укажите корректный email представителя клиента.');
+ if(String(item[P+'DOCUMENT_TYPE'])==='2415'&&!String(item[P+'OTHER_TITLE']||'').trim())issues.push('Укажите название документа для типа «Иное».');
+ if(['2403','2405'].includes(String(item[P+'DOCUMENT_TYPE']))&&!refs(item[P+'BASE_CONTRACT_FILE']).length&&!String(item[P+'CONTRACT_URL']||'').trim())issues.push('Для дополнительного соглашения приложите действующий договор или укажите ссылку на него.');
+ return issues;
+}
+export function businessError(code,item={}){
+ const type=String(item[P+'DOCUMENT_TYPE']);
+ const missing=type==='2421'?'Приложите и счёт, и акт.':type==='2417'?'Приложите подготовленный счёт.':type==='2419'?'Приложите подготовленный акт.':Number(item.previousStageId)===339?'Приложите финальный подписанный комплект.':'Приложите актуальный файл документа.';
+ const messages={REQUEST_DATA_INCOMPLETE:requestIssues(item).join(' '),OUTGOING_VARIANTS_REQUIRED:'Дождитесь подготовки PDF с подписью и печатью для email и чистой версии для ЭДО. Результат и необходимые действия указаны в поле «Подготовка комплекта».',HANDOFF_REQUIRED_FILE_MISSING:missing,HANDOFF_PROJECT_VERSION_CHANGED:'Документ или данные заявки изменились. Передайте актуальную версию юристу и повторите согласования.',HANDOFF_PACKAGE_VERSION_CHANGED:'Комплект изменился после проверки. Верните его на подготовку и повторную проверку менеджером.',HANDOFF_CLIENT_APPROVAL_MISSING:'Зафиксируйте согласие клиента на текущую версию документа.',HANDOFF_HEAD_APPROVAL_MISSING:'Текущая версия ещё не согласована руководителем менеджера. Передайте её руководителю до отправки клиенту.',HANDOFF_MANAGER_APPROVAL_MISSING:'Менеджер должен проверить текущий подготовленный комплект перед отправкой.',HANDOFF_MANAGER_CONTEXT_CHANGED:'После проверки менеджером изменились файлы, адресаты или условия отправки. Повторите проверку комплекта менеджером.',HANDOFF_MANAGER_RECEIPT_MISSING:'Не найдено подтверждение проверки комплекта менеджером. Передайте комплект на повторную проверку.',SIGNING_CHANNEL_REQUIRED:'Выберите способ подписания и обмена перед подготовкой комплекта.',ITEM_CHANGED_DURING_CAPTURE:'Во время сохранения документ изменился. Сохраняем новую версию; передача продолжится автоматически.',CLIENT_FILE_MISSING:'Приложите файл, который вернул клиент, чтобы передать правки юристу.',BITRIX_TRANSPORT_ERROR:'Bitrix24 временно недоступен. Повторим обработку автоматически; повторно создавать заявку не нужно.',BITRIX_API_ERROR:'Bitrix24 не подтвердил действие. Проверим результат и повторим обработку автоматически; повторно создавать заявку не нужно.',FILE_TOO_LARGE:'Файл превышает размер, который можно обработать автоматически. Анна или юрист смогут продолжить работу с ним вручную.'};
+ return messages[code]||'Не удалось завершить обработку документа. Повторим попытку автоматически. Если обработка не возобновится, администратор проверит причину; повторно создавать заявку не нужно.';
+}

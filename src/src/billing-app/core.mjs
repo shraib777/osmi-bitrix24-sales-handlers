@@ -13,13 +13,13 @@ export function assertSource(item,user){
  if(!item[P+'COUNTERPARTY_NAME']||!item[P+'CLIENT_EMAIL'])throw Error('В договорной заявке отсутствуют контрагент или контакт клиента.');
 }
 const text=(v,label,max)=>{const s=String(v??'').trim();if(!s||s.length>max)throw Error('Укажите '+label+'.');return s;};
-function date(v){const s=String(v||'');if(!/^\d{4}-\d{2}-\d{2}$/.test(s)||new Date(s+'T00:00:00Z').toISOString().slice(0,10)!==s)throw Error('Укажите желаемую дату результата.');return s;}
+function date(v){const s=String(v||'');if(!s)return ''; if(!/^\d{4}-\d{2}-\d{2}$/.test(s)||new Date(s+'T00:00:00Z').toISOString().slice(0,10)!==s)throw Error('Укажите желаемую дату результата.');return s;}
 const stable=v=>Array.isArray(v)?`[${v.map(stable).join(',')}]`:v&&typeof v==='object'?`{${Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+stable(v[k])).join(',')}}`:JSON.stringify(v??null);
 export function checkpointText(item){
- const slots=['DOCUMENT_TYPE','OTHER_TITLE','COUNTERPARTY_NAME','CLIENT_EMAIL','REQUEST_TEXT','DUE_DATE','PROJECT_URL','CONTRACT_URL','SIGNING_CHANNEL'];
+ const slots=['DOCUMENT_TYPE','OTHER_TITLE','COUNTERPARTY_NAME','CLIENT_EMAIL','REQUEST_TEXT','DUE_DATE','PROJECT_URL','CONTRACT_URL'];
  const refs=v=>(Array.isArray(v)?v:[v]).filter(f=>f&&typeof f==='object'&&f.id);
  const source=refs(item[P+'LEGAL_PROJECT'])[0];if(!source)throw Error('Отсутствует согласованный исходный проект.');
- return stable({sources:[String(source.id)],context:{...Object.fromEntries(slots.map(k=>[k,item[P+k]??null])),SOURCE_FILES:refs(item[P+'SOURCE_FILES']).map(f=>String(f.id))}});
+ return stable({sources:[String(source.id)],context:{...Object.fromEntries(slots.map(k=>[k,item[P+k]??null])),SOURCE_FILES:refs(item[P+'SOURCE_FILES']).map(f=>String(f.id)),BASE_CONTRACT_FILE:refs(item[P+'BASE_CONTRACT_FILE']).map(f=>String(f.id))}});
 }
 async function assertCurrentVersion(item){const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(checkpointText(item)));const key=Array.from(new Uint8Array(bytes),v=>v.toString(16).padStart(2,'0')).join('');if(key!==item[P+'VERSION_KEY'])throw Error('Данные договора изменились после согласования. Требуется повторная проверка.');}
 export const sourceKey=i=>JSON.stringify([i.id,i.stageId,...['VERSION_KEY','HEAD_APPROVED_KEY','CLIENT_APPROVED_KEY','COUNTERPARTY_NAME','CLIENT_EMAIL','CONTRACT_EMAIL','PROJECT_URL','SIGNING_CHANNEL'].map(k=>i[P+k]??'')]);
