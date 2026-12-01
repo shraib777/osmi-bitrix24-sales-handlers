@@ -467,6 +467,26 @@ export class LegalHandoff {
     const moved=String(item.movedTime||'');
     if(!moved)throw new ArchiveError('HANDOFF_TIME_MISSING');
     validateTransfer(item);
+    let managerApprovalReceipt;
+    if(from===345){
+      const folder=await this.store.folder(itemId);
+      const readApproval=async key=>{
+        if(!/^[a-f0-9]{64}$/.test(String(key||'')))throw new ArchiveError('HANDOFF_MANAGER_RECEIPT_MISSING');
+        const file=await this.store.find(folder,`handoff-${key}.json`);
+        if(!file)throw new ArchiveError('HANDOFF_MANAGER_RECEIPT_MISSING');
+        return this.store.readJson(file);
+      };
+      let key=item[P+'HANDOFF_RECEIPT_KEY'], approved=await readApproval(key);
+      // A stage update can fail after writing this attempt's receipt. Follow its
+      // original approval link so retries remain bound to the manager decision.
+      if(approved.from===345&&approved.target===target&&approved.requestedAt===moved&&approved.input===input){
+        key=approved.managerApprovalReceipt;approved=await readApproval(key);
+      }
+      if(approved.schema!==1||approved.typeId!==TYPE_ID||String(approved.itemId)!==String(itemId)||approved.from!==327||approved.target!==345||approved.input!==input){
+        throw new ArchiveError('HANDOFF_MANAGER_CONTEXT_CHANGED');
+      }
+      managerApprovalReceipt=key;
+    }
     const record=await this.archiver.process(item,{checkpointSpec:transferSpec(item),force:true});
     let current=await this.api.getItem(itemId);
     if(Number(current.stageId)!==this.stageId || Number(current.previousStageId)!==from || String(current.movedTime)!==moved || transferInput(current)!==input)throw new ArchiveError('ITEM_CHANGED_DURING_CAPTURE');
@@ -478,6 +498,7 @@ export class LegalHandoff {
     const folder=record?.folder||await this.store.folder(itemId);
     const id=sha(stable({itemId:String(itemId),from,target,moved,input}));
     const receipt={schema:1,typeId:TYPE_ID,itemId:String(itemId),from,target,transferredBy:Number(item.movedBy)||null,requestedAt:moved,input,
+      ...(managerApprovalReceipt?{managerApprovalReceipt}:{}),
       files:[...(record?.records?.values()||[])].map(r=>({slot:r.slot,sourceId:r.sourceId,sha256:r.sha256,blobId:r.blobId})).sort((a,b)=>`${a.slot}:${a.sourceId}`.localeCompare(`${b.slot}:${b.sourceId}`))};
     await this.lease.assert();
     await this.store.putJson(folder,`handoff-${id}.json`,receipt);
