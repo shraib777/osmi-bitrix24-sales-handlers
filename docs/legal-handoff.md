@@ -30,3 +30,6 @@ AI/lawyer pair preservation remains a requirement of the future AI integration: 
 Rollback must restore native successful action destinations together with disabling the handoff flag. Do not disable the processor while requests are still waiting on 341. Original routes and UI change evidence are retained in the local development project's `implementation/evidence/handoff-native-edit-result.json`.
 
 On 2026-11-26 the user cancelled role summaries. The current deployment sets `LEGAL_ROLE_SUMMARIES_ENABLED=false` and hides the summary field in native tasks. `LEGAL_HANDOFF_ENABLED=true` remains active: capture, immutable receipts and handoff do not require summaries.
+
+
+On 2026-12-01 contract preparation and sending were separated. Stage 325 only prepares the contract. Manager approval at 327 archives the checked package and enters 345 (`anna_contract_send`). Anna sends that approved version manually by email and, when selected, uploads it to EDO. Successful sending is archived before 337 (GD, EDO only) or 339 (final signatures/files for email/paper). No automatic sending or signing was enabled. A changed package or missing manager approval blocks the handoff from 345. Billing stages 329/331/333/335 retain their existing route.

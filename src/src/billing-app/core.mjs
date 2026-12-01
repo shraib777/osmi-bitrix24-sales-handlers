@@ -1,6 +1,6 @@
 export const P='UF_RPA_57_';
 export const TYPE_ID=57;
-export const STAGES=[325,327,337,339,315];
+export const STAGES=[325,327,345,337,339,315];
 const CONTRACTS=[2403,2405,2407,2409,2411,2415];
 const BILLING={invoice:2417,act:2419,both:2421};
 const LABELS={invoice:'Счёт',act:'Акт',both:'Счёт + акт'};
