@@ -47,7 +47,7 @@ const writes = a => a.calls.filter(c => !['rpa.timeline.listForItem', 'bizproc.w
 test('error is visible in the card and feed; same episode does not repeat notifications across restarts', async () => {
   const a = new ControlApi();
   await a.controls.reportError(19, new ArchiveError('FILE_TOO_LARGE'));
-  assert.match(a.item[P + 'TECH_ERROR'], /FILE_TOO_LARGE/);
+  assert.match(a.item[P + 'TECH_ERROR'], /Файл превышает размер/);
   assert.equal(a.rows.length, 1);
   assert.deepEqual(a.calls.filter(c => c.method === 'im.notify.system.add').map(c => c.params.USER_ID), [1, 7]);
   const before = writes(a).length;
