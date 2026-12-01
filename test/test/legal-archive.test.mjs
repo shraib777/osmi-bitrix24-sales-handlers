@@ -152,7 +152,7 @@ test('lost successful stage-change response reconciles without duplicate handoff
 });
 test('handoff routing keeps manager, head, Anna and GD decisions separate',()=>{
   const base={ [P+'DOCUMENT_TYPE']:'2415',[P+'SIGNING_CHANNEL']:'2423'};
-  for(const[from,to]of [[313,321],[319,321],[321,323],[323,325],[325,327],[327,337],[337,339],[339,315]])assert.equal(handoffTarget({...base,previousStageId:from}),to);
+  for(const[from,to]of [[313,321],[319,321],[321,323],[323,325],[325,327],[327,345],[345,337],[337,339],[339,315]])assert.equal(handoffTarget({...base,previousStageId:from}),to);
   const billing={...base,[P+'DOCUMENT_TYPE']:'2421'};
   for(const[from,to]of [[329,331],[331,333],[333,335],[335,337],[337,315]])assert.equal(handoffTarget({...billing,previousStageId:from}),to);
   assert.equal(handoffTarget({...billing,previousStageId:335,[P+'SIGNING_CHANNEL']:'2425'}),315);
@@ -337,4 +337,37 @@ test('missing author profile never substitutes another person email', async () =
   const f = await fixture(); f.api.item.createdBy = '7'; f.api.users = [{ ID: '8', EMAIL: 'wrong@example.test' }];
   await assert.rejects(f.process(), /AUTHOR_EMAIL_UNAVAILABLE/);
   assert.ok(!f.api.item[P + 'MANAGER_EMAIL']);
+});
+
+async function contractSendFixture(channel='2423') {
+  const f=await transferFixture();delete f.api.item[P+'LEGAL_PROJECT'];
+  f.api.item[P+'SIGNING_CHANNEL']=channel;f.api.attach('CONTRACT_PACKAGE','Prepared contract');
+  f.api.item.previousStageId=325;assert.equal((await f.handoff.process(19)).target,327);
+  return f;
+}
+test('manager approves and archives contract before Anna receives a separate sending task',async()=>{
+  const f=await contractSendFixture();
+  f.api.item.stageId=341;f.api.item.previousStageId=327;f.api.item.movedTime='2026-12-01T10:01:00+03:00';
+  const result=await f.handoff.process(19);assert.equal(result.target,345);
+  assert.equal(f.api.item[P+'PACKAGE_APPROVED_KEY'],f.api.item[P+'PACKAGE_VERSION_KEY']);
+  const receipt=[...f.api.disk.values()].find(x=>x.NAME===`handoff-${result.receipt}.json`);
+  assert.equal((await f.store.readJson(receipt)).target,345);
+  assert.ok(!f.api.calls.some(c=>c.method==='rpa.item.update'&&[337,339].includes(c.params.fields.stageId)));
+});
+test('sending cannot bypass manager approval; email and paper proceed to final files, EDO to GD',async()=>{
+  for(const[channel,target]of [['2423',337],['2425',339],['2427',339]]) {
+    const f=await contractSendFixture(channel);f.api.item.stageId=341;f.api.item.previousStageId=345;
+    await assert.rejects(f.handoff.process(19),/HANDOFF_MANAGER_APPROVAL_MISSING/);
+    assert.equal(f.api.item.stageId,341);
+    f.api.item[P+'PACKAGE_APPROVED_KEY']=f.api.item[P+'PACKAGE_VERSION_KEY'];
+    assert.equal((await f.handoff.process(19)).target,target);
+  }
+});
+test('replacement package or changed request invalidates sending approval',async()=>{
+  for(const change of [f=>f.api.attach('CONTRACT_PACKAGE','Changed contract'),f=>f.api.item[P+'REQUEST_TEXT']='Changed facts']){
+    const f=await contractSendFixture();f.api.item[P+'PACKAGE_APPROVED_KEY']=f.api.item[P+'PACKAGE_VERSION_KEY'];
+    f.api.item.stageId=341;f.api.item.previousStageId=345;change(f);
+    await assert.rejects(f.handoff.process(19),/HANDOFF_PACKAGE_VERSION_CHANGED/);assert.equal(f.api.item.stageId,341);
+  }
+  assert.throws(()=>handoffTarget({previousStageId:345,[P+'DOCUMENT_TYPE']:'2421'}),/INVALID_HANDOFF_ROUTE/);
 });
