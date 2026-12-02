@@ -337,15 +337,16 @@ export class LegalArchiver {
     if (sha(data) !== record.sha256) throw new ArchiveError('ARCHIVE_HASH_MISMATCH');
     return { ...record, bytes: data };
   }
-  async history(item, slot, file, folder) {
+  async history(item, slot, file, folder, observedItem) {
     const record = await this.record(item, slot, file, folder);
     const historyField = P + SOURCE_FIELDS[slot];
     const indexName = `history-${slot}-${file.id}.json`;
     let saved = await this.store.find(folder, indexName);
     let index = saved ? await this.store.readJson(saved) : null;
+    if(index&&observedItem&&fileRefs(observedItem[historyField]).some(f=>String(f.id)===String(index.historyFileId)))return{...record,historyFileId:String(index.historyFileId)};
     let current = await this.api.getItem(item.id);
     let entries = fileRefs(current[historyField]);
-    if (index && entries.some(f => String(f.id) === String(index.historyFileId))) return record;
+    if (index && entries.some(f => String(f.id) === String(index.historyFileId))) return {...record,historyFileId:String(index.historyFileId)};
     // Covers historical copies created by the previous prototype and ambiguous uploads.
     let match;
     for (const candidate of entries) {
@@ -367,7 +368,7 @@ export class LegalArchiver {
       throw new ArchiveError('HISTORY_LINK_REMOVED');
     }
     if (!saved) { await this.lease.assert(); await this.store.putJson(folder, indexName, index); }
-    return record;
+    return {...record,historyFileId:String(match.id)};
   }
   async checkpoint(item, folder, spec, records) {
     const refs = spec.sources.map(s => fileRefs(item[P + s]));
@@ -452,14 +453,15 @@ export class LegalArchiver {
     const archived=[];
     for(const {slot,file}of pairs){const saved=await this.store.find(folder,`source-${slot}-${file.id}.json`);if(saved){const r=await this.store.readJson(saved);if(/^\d+$/.test(String(r.blobId)))archived.push(r.blobId);}}
     await this.store.prefetchMetadata(archived);
-    const records = new Map();
+    const records = new Map(),historyView=item;
     for (const slot of Object.keys(SOURCE_FIELDS)) for (const file of fileRefs(item[P + slot])) {
-      records.set(`${slot}:${file.id}`, await this.history(item, slot, file, folder));
+      records.set(`${slot}:${file.id}`, await this.history(item, slot, file, folder, historyView));
       if(shouldYield())return{yielded:true};
     }
     const spec = checkpointSpec === undefined ? checkpointFor(item) : checkpointSpec;
     if (spec) await this.checkpoint(item, folder, spec, records);
     const after = await this.api.getItem(item.id);
+    for(const r of records.values())if(r.historyFileId&&!fileRefs(after[P+SOURCE_FIELDS[r.slot]]).some(f=>String(f.id)===r.historyFileId))throw new ArchiveError('HISTORY_LINK_REMOVED');
     if (fingerprint(after) === fingerprint(item)) {
       if (this.observed.size >= 2000) this.observed.clear();
       this.observed.set(String(item.id), { key: observation(after), at: Date.now() });
@@ -587,7 +589,7 @@ export class LegalHandoff {
     if(from===321)fields[P+'CLIENT_APPROVED_KEY']=current[P+'VERSION_KEY'];
     if(from===323)fields[P+'HEAD_APPROVED_KEY']=current[P+'VERSION_KEY'];
     if([327,333].includes(from))fields[P+'PACKAGE_APPROVED_KEY']=current[P+'PACKAGE_VERSION_KEY'];
-    if(Object.keys(fields).length){await this.lease.assert();await this.api.updateItem(itemId,fields);}
+    if(this.summaries&&Object.keys(fields).length){await this.lease.assert();await this.api.updateItem(itemId,fields);}
     const folder=record?.folder||await this.store.folder(itemId);
     const id=sha(stable({itemId:String(itemId),from,target,moved,input}));
     const receipt={schema:1,typeId:TYPE_ID,itemId:String(itemId),from,target,transferredBy:Number(item.movedBy)||null,requestedAt:moved,input,
@@ -603,7 +605,7 @@ export class LegalHandoff {
     if(Number(current.stageId)===317)return {cancelled:true};
     if(Number(current.stageId)!==this.stageId || Number(current.previousStageId)!==from || String(current.movedTime)!==moved || transferInput(current)!==input)throw new ArchiveError('ITEM_CHANGED_DURING_CAPTURE');
     await this.lease.assert();
-    await this.api.updateItem(itemId,{[P+'HANDOFF_RECEIPT_KEY']:id,[P+'PROCESS_STATUS']:handoffStatus(target),[P+'TECH_ERROR']:'',[P+'TECH_ERROR_KEY']:''});
+    await this.api.updateItem(itemId,{...(!this.summaries?fields:{}),[P+'HANDOFF_RECEIPT_KEY']:id,[P+'PROCESS_STATUS']:handoffStatus(target),[P+'TECH_ERROR']:'',[P+'TECH_ERROR_KEY']:''});
     await this.lease.assert();
     try { await this.api.updateItem(itemId,{stageId:target}); }
     catch(error) { if(Number((await this.api.getItem(itemId)).stageId)!==target)throw error; }
