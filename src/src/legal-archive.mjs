@@ -1,3 +1,4 @@
+import {LegalControlWatcher} from './legal-control-watch.mjs';
 import {LegalPreparationWorker,LegalConversationNotifications,packagePrepared} from './legal-preparation-worker.mjs';
 import {businessError, requestIssues,handoffStatus} from './legal-policy.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -550,23 +551,29 @@ export class LegalHandoff {
 // Feed comments are the audited source of a cancellation request. Never infer
 // its author from item.updatedBy: background archival also updates that field.
 export class LegalProcessControls {
-  constructor(api, lease) { this.api = api; this.lease = lease; }
-  async timeline(itemId) {
-    const rows = []; let start = 0;
+  constructor(api, lease, {cancellationLocks=new Map()}={}) { this.api = api; this.lease = lease; this.cancellationLocks=cancellationLocks; }
+  async timeline(itemId, {afterId=0,descending=false}={}) {
+    const rows = []; let start = 0, previousLast = Infinity;
     for (;;) {
-      const page = await this.api.call('rpa.timeline.listForItem', { typeId: TYPE_ID, itemId, start });
+      const page = await this.api.call('rpa.timeline.listForItem', { typeId: TYPE_ID, itemId, start, ...(descending?{order:{id:'DESC'}}:{}) });
       const batch = page.result?.timeline;
       if (!Array.isArray(batch)) throw new ArchiveError('INVALID_TIMELINE');
       if (batch.some(r => Number(r.typeId) !== TYPE_ID || String(r.itemId) !== String(itemId))) throw new ArchiveError('TIMELINE_OUTSIDE_ITEM');
-      rows.push(...batch);
+      if(descending&&batch.length){
+        const ids=batch.map(r=>Number(r.id));
+        if(ids.some((id,i)=>!Number.isFinite(id)||(i&&id>=ids[i-1]))||ids[0]>=previousLast)throw new ArchiveError('INVALID_TIMELINE_ORDER');
+        previousLast=ids.at(-1);
+      }
+      rows.push(...batch.filter(r=>Number(r.id)>Number(afterId)));
+      if(descending&&batch.some(r=>Number(r.id)<=Number(afterId)))return rows;
       if (page.next === undefined && batch.length < 50) return rows;
       const next = Number(page.next ?? start + 50);
       if (next <= start) throw new ArchiveError('INVALID_PAGINATION');
       start = next;
     }
   }
-  async commentOnce(itemId, marker, message) {
-    if ((await this.timeline(itemId)).some(r => r.action === 'comment' && Number(r.userId) === 1 && String(r.description).includes(marker))) return;
+  async commentOnce(itemId, marker, message, {afterId=0}={}) {
+    if ((await this.timeline(itemId,{afterId,descending:afterId>0})).some(r => r.action === 'comment' && Number(r.userId) === 1 && String(r.description).includes(marker))) return;
     await this.lease.assert();
     await this.api.call('rpa.comment.add', { typeId: TYPE_ID, itemId, fields: { description: `${message}\n${marker}` } });
   }
@@ -622,13 +629,18 @@ export class LegalProcessControls {
       start = Number(page.next);
     }
   }
-  async cancel(itemId, { dryRun = true } = {}) {
+  async cancel(itemId, options={}) {
+    const key=String(itemId),pending=(this.cancellationLocks.get(key)||Promise.resolve()).catch(()=>{}).then(()=>this.cancelNow(itemId,options));
+    this.cancellationLocks.set(key,pending);try{return await pending;}finally{if(this.cancellationLocks.get(key)===pending)this.cancellationLocks.delete(key);}
+  }
+  async cancelNow(itemId, { dryRun = true, timelineRows } = {}) {
     let item = await this.api.getItem(itemId);
     if (Number(item.stageId) === 315) return { cancelled: false, reason: 'already_completed' };
-    const rows = await this.timeline(itemId);
+    const rows = timelineRows??await this.timeline(itemId,{afterId:Number(item[P+'CANCELLED_COMMAND_ID'])||0,descending:true});
+    if(rows.some(r=>r.typeId!==undefined&&(Number(r.typeId)!==TYPE_ID||String(r.itemId)!==String(itemId))))throw new ArchiveError('TIMELINE_OUTSIDE_ITEM');
     const command = rows.filter(r => r.action === 'comment' && [1, Number(item.createdBy)].includes(Number(r.userId)) && /^\s*ОТМЕНИТЬ ЗАЯВКУ:\s*\S[\s\S]{2,999}\s*$/iu.test(String(r.textDescription ?? r.description)))
       .sort((a, b) => Number(b.id) - Number(a.id))[0];
-    if (!command) return { cancelled: false, reason: 'no_authorized_command' };
+    if (!command) return item[P+'CANCELLED_COMMAND_ID']?{cancelled:Number(item.stageId)===317,reason:'command_already_processed'}:{cancelled:false,reason:'no_authorized_command'};
     if (String(item[P + 'CANCELLED_COMMAND_ID']) === String(command.id)) return { cancelled: Number(item.stageId) === 317, reason: 'command_already_processed' };
     const workflows = await this.workflows(itemId);
     const plan = { itemId, commandId: command.id, authorId: command.userId, workflowIds: workflows.map(w => w.ID), targetStageId: 317 };
@@ -636,7 +648,7 @@ export class LegalProcessControls {
     // Freeze the exact request before touching active workflows. No approval
     // task is completed to achieve cancellation, and no files are deleted.
     const reason = String(command.textDescription ?? command.description).replace(/^\s*ОТМЕНИТЬ ЗАЯВКУ:\s*/iu, '').replace(/[<>\[\]]/g, '').trim();
-    await this.commentOnce(itemId, `[legal-cancel-request:${command.id}]`, `Принята отмена заявки по комментарию №${command.id}, автор ${command.userId}. Причина: ${reason}\nЗадания и напоминания останавливаются.`);
+    await this.commentOnce(itemId, `[legal-cancel-request:${command.id}]`, `Принята отмена заявки по комментарию №${command.id}, автор ${command.userId}. Причина: ${reason}\nЗадания и напоминания останавливаются.`,{afterId:Number(command.id)});
     let pending = workflows;
     for (let round = 0; pending.length && round < 3; round++) {
       for (const w of pending) {
@@ -659,7 +671,7 @@ export class LegalProcessControls {
     if ((await this.workflows(itemId)).length) throw new ArchiveError('CANCELLATION_STILL_RUNNING');
     await this.lease.assert();
     await this.api.updateItem(itemId, { [P + 'CANCELLED_COMMAND_ID']: String(command.id) });
-    await this.commentOnce(itemId, `[legal-cancelled:${command.id}]`, `Заявка отменена по комментарию №${command.id}. Задания и напоминания остановлены. Карточка, причина отмены и архив документов сохранены.`);
+    await this.commentOnce(itemId, `[legal-cancelled:${command.id}]`, `Заявка отменена по комментарию №${command.id}. Задания и напоминания остановлены. Карточка, причина отмены и архив документов сохранены.`,{afterId:Number(command.id)});
     return { cancelled: true, ...plan };
   }
 }
@@ -676,7 +688,8 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
   const store = new DiskStore(api, env.LEGAL_ARCHIVE_FOLDER_ID);
   const lease = new DiskLease(store);
   const archiver = new LegalArchiver(api, store, lease);
-  const controls = new LegalProcessControls(api, lease);
+  const cancellationLocks=new Map();
+  const controls = new LegalProcessControls(api, lease,{cancellationLocks});
   const feedbackEnabled = env.LEGAL_PROCESS_FEEDBACK_ENABLED === 'true';
   const cancellationEnabled = env.LEGAL_PROCESS_CANCELLATION_ENABLED === 'true';
   const summariesEnabled = env.LEGAL_ROLE_SUMMARIES_ENABLED === 'true';
@@ -698,14 +711,19 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
   if (!Number.isFinite(pollMs) || [...allow].some(id => !/^\d+$/.test(id))) throw new ArchiveError('INVALID_ARCHIVE_CONFIG');
   const handoffPollMs=Math.max(5000,Number(env.LEGAL_HANDOFF_POLL_MS||5000));
   if(!Number.isFinite(handoffPollMs))throw new ArchiveError('INVALID_HANDOFF_POLL');
-  let stopped = false, timer, running, priorityTimer, priorityRunning, verified=false;
+  let stopped = false, timer, running, priorityTimer, priorityRunning, controlTimer, controlRunning, verified=false;
   const locks=new Map();
   const locked=async(id,fn)=>{const key=String(id),next=(locks.get(key)||Promise.resolve()).catch(()=>{}).then(fn);locks.set(key,next);try{return await next;}finally{if(locks.get(key)===next)locks.delete(key);}};
   const log = fields => logger(JSON.stringify({ ...fields, component: 'legal_archive', aiEnabled: false }));
   const report=async(itemId,error)=>{
+    const latest=await api.getItem(itemId);if([315,317].includes(Number(latest.stageId)))return;
     log({event:'item_error',itemId,code:error instanceof ArchiveError||error instanceof ClientReviewError?error.code:'UNEXPECTED_ERROR'});
     if(feedbackEnabled){try{await controls.reportError(itemId,error instanceof ClientReviewError?new ArchiveError(error.code):error);}catch(e){log({event:'feedback_error',itemId,code:e instanceof ArchiveError?e.code:'UNEXPECTED_ERROR'});}}
   };
+  const controlApi=(cancellationEnabled||conversations)?apiFactory(env.LEGAL_ARCHIVE_WEBHOOK_URL,{intervalMs:2000}):null;
+  const controlControls=controlApi?new LegalProcessControls(controlApi,lease,{cancellationLocks}):null;
+  const fastConversations=controlApi&&conversations?new LegalConversationNotifications(controlApi,lease,controlControls):null;
+  const watcher=controlApi?new LegalControlWatcher(controlApi,lease,{controls:controlControls,conversations:fastConversations,cancelEnabled:cancellationEnabled,allow,onError:report}):null;
   const once = async () => {
     const type = (await api.call('rpa.type.get', { id: TYPE_ID })).result.type;
     if (type.title !== 'Юридические документы — разработка') throw new ArchiveError('UNEXPECTED_RPA_TYPE');
@@ -724,11 +742,11 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
         if (allow.size && !allow.has(String(item.id))) continue;
         try {
           await locked(item.id,async()=>{
-            if (cancellationEnabled) await controls.cancel(item.id, { dryRun: false });
+            if (cancellationEnabled&&!watcher) await controls.cancel(item.id, { dryRun: false });
             const current=await api.getItem(item.id);
             if((handoff && Number(current.stageId)===handoff.stageId)||(review&&Number(current.stageId)===review.stageId))return;
             if(preparation)await preparation.process(item.id);
-            if(conversations)await conversations.process(item.id);
+            if(conversations&&!watcher)await conversations.process(item.id);
             await archiver.process(await api.getItem(item.id));
             await billingLink(await api.getItem(item.id));
             if(summariesEnabled && ![315,317].includes(Number(current.stageId)))await summaries.update(item.id);
@@ -749,7 +767,7 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
     let start=0;
     for(;;){
       const activeStages=[309,311,313,319,321,323,325,327,329,331,333,335,337,339,345,...(billingCode?[315]:[]),...[handoff?.stageId,review?.stageId].filter(Boolean)];
-      const priorityStages=(summariesEnabled||conversations)?activeStages:[...new Set([handoff?.stageId,review?.stageId,...(preparation?[325,331]:[]),...(billingCode?[325,327,345,337,339,315]:[])].filter(Boolean))];
+      const priorityStages=summariesEnabled?activeStages:[...new Set([handoff?.stageId,review?.stageId,...(preparation?[325,331]:[]),...(billingCode?[325,327,345,337,339,315]:[])].filter(Boolean))];
       const page=await api.call('rpa.item.list',{typeId:TYPE_ID,filter:{stageId:priorityStages},start,order:{id:'ASC'}});
       if(!Array.isArray(page.result?.items))throw new ArchiveError('INVALID_HANDOFF_LIST');
       const prioritized=[...page.result.items].sort((a,b)=>(Number(b.stageId)===handoff?.stageId)-(Number(a.stageId)===handoff?.stageId));
@@ -761,7 +779,7 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
         try{
           if(review&&Number(item.stageId)===review.stageId){const result=await locked(item.id,()=>review.process(item.id));if(result.transferred){if(feedbackEnabled)await controls.recover(item.id);log({event:'client_review_complete',itemId:item.id,target:result.target,manual:result.manual,changes:result.changes});}}
           else if(handoff&&Number(item.stageId)===handoff.stageId){const result=await locked(item.id,()=>handoff.process(item.id));if(result.returned)log({event:'business_return',itemId:item.id,from:result.from,target:result.target});if(result.transferred){await billingLink(await api.getItem(item.id));log({event:'handoff_complete',itemId:item.id,from:result.from,target:result.target,files:result.files});}}
-          else await locked(item.id,async()=>{if(preparation)await preparation.process(item.id);if(conversations)await conversations.process(item.id);if(billingCode)await billingLink(await api.getItem(item.id));});
+          else await locked(item.id,async()=>{if(preparation)await preparation.process(item.id);if(conversations&&!watcher)await conversations.process(item.id);if(billingCode)await billingLink(await api.getItem(item.id));});
           if(summariesEnabled&&!String(item[P+'ROLE_SUMMARY']||'').startsWith(buildRoleSummary(item).text.split('\n')[0]+'\n'))await locked(item.id,()=>summaries.update(item.id));
         }
         catch(error){await report(item.id,error);}
@@ -780,11 +798,13 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
     running = once().catch(error => log({ event: 'poll_error', code: error instanceof ArchiveError ? error.code : 'UNEXPECTED_ERROR' }))
       .finally(() => { if (!stopped) { timer = setTimeout(tick, pollMs); timer.unref?.(); } });
   };
+  const controlTick=()=>{if(stopped)return;controlRunning=(async()=>{if(verified)await watcher.poll();})().catch(e=>log({event:'control_poll_error',code:e instanceof ArchiveError?e.code:'UNEXPECTED_ERROR'})).finally(()=>{if(!stopped){controlTimer=setTimeout(controlTick,10000);controlTimer.unref?.();}});};
+  if(watcher){controlTimer=setTimeout(controlTick,3000);controlTimer.unref?.();}
   timer = setTimeout(tick, 1000); timer.unref?.();
   if(handoff||review){priorityTimer=setTimeout(priorityTick,2000);priorityTimer.unref?.();}
   return { enabled: true, async stop() {
-    stopped = true; clearTimeout(timer);clearTimeout(priorityTimer);
-    await Promise.allSettled([running,priorityRunning]);
+    stopped = true; clearTimeout(timer);clearTimeout(priorityTimer);clearTimeout(controlTimer);
+    await Promise.allSettled([running,priorityRunning,controlRunning]);
     await lease.release().catch(() => {});
   } };
 }
