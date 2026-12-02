@@ -1,7 +1,9 @@
+import {renderPdfPage} from './legal-raster.mjs';
+import {recognizePage} from './legal-ocr.mjs';
 import {createHash} from 'node:crypto';
 import {mkdtemp,readFile,writeFile,rm,access} from 'node:fs/promises';
 import {tmpdir} from 'node:os';import path from 'node:path';import {execFile} from 'node:child_process';import {promisify} from 'node:util';
-import {PDFDocument} from 'pdf-lib';import {PNG} from 'pngjs';import JSZip from 'jszip';import xml from 'xml-js';
+import {PDFDocument,degrees} from 'pdf-lib';import {PNG} from 'pngjs';import JSZip from 'jszip';import xml from 'xml-js';
 const exec=promisify(execFile), hash=x=>createHash('sha256').update(x).digest('hex');
 export class PreparationError extends Error{constructor(code){super(code);this.code=code;}}
 const ownDomain=e=>/@(?:osmi-it\.ru|osmi-ai\.ru)$/i.test(e);
@@ -23,50 +25,88 @@ export async function convertToPdf(bytes,name,{loBin=process.env.LEGAL_SOFFICE_B
  if(bytes.subarray(0,5).toString()==='%PDF-')return Buffer.from(bytes);
  if(!/\.docx$/i.test(name))throw new PreparationError('DOCUMENT_FORMAT_UNSUPPORTED');
  const dir=await mkdtemp(path.join(tmpdir(),'osmi-legal-'));try{const input=path.join(dir,'source.docx');await writeFile(input,await acceptedDocx(bytes));await execImpl(loBin,[`-env:UserInstallation=file://${dir}/profile`,'--headless','--nologo','--nodefault','--nofirststartwizard','--convert-to','pdf:writer_pdf_Export','--outdir',dir,input],{timeout:90000,maxBuffer:1024*1024,env:process.env});const out=await readFile(path.join(dir,'source.pdf'));if(out.subarray(0,5).toString()!=='%PDF-')throw new Error();return out;}catch(e){if(e instanceof PreparationError)throw e;throw new PreparationError('DOCUMENT_CONVERSION_UNAVAILABLE');}finally{await rm(dir,{recursive:true,force:true});}}
-export async function inspectPdf(bytes,{ocr=false,maxPages=80}={}){
+export async function inspectPdf(bytes,{ocr=false,maxPages=80,ocrImpl=recognizePage,ocrBin}={}){
  const canvas=await import('@napi-rs/canvas');for(const k of ['DOMMatrix','ImageData','Path2D'])if(!globalThis[k])globalThis[k]=canvas[k];
- const {getDocument}=await import('pdfjs-dist/legacy/build/pdf.mjs');const doc=await getDocument({data:new Uint8Array(bytes),useSystemFonts:true,isEvalSupported:false}).promise;
+ const {getDocument,OPS}=await import('pdfjs-dist/legacy/build/pdf.mjs');const doc=await getDocument({data:new Uint8Array(bytes),useSystemFonts:true,isEvalSupported:false}).promise;
  if(doc.numPages>maxPages){await doc.destroy();throw new PreparationError('DOCUMENT_TOO_MANY_PAGES');}
  const pages=[];
- try{for(let n=1;n<=doc.numPages;n++){const page=await doc.getPage(n);const viewport=page.getViewport({scale:1});const tc=await page.getTextContent();let items=tc.items.filter(i=>i.str).map(i=>({text:i.str,x:i.transform[4],y:i.transform[5],width:i.width,height:i.height||Math.abs(i.transform[3])}));let text=items.map(x=>x.text).join(' '),usedOCR=false;
- usedOCR=items.length===0;
- pages.push({number:n,width:viewport.width,height:viewport.height,text,items,ocr:usedOCR});page.cleanup();}
+ try{for(let n=1;n<=doc.numPages;n++){const page=await doc.getPage(n);const viewport=page.getViewport({scale:1,rotation:0});const tc=await page.getTextContent();let items=tc.items.filter(i=>i.str).map(i=>{const[a,b,c,d,e,f]=viewport.transform,x=i.transform[4],y=i.transform[5],unit=Math.hypot(a,b);return{text:i.str,x:a*x+c*y+e,y:viewport.height-(b*x+d*y+f),width:i.width*unit,height:(i.height||Math.abs(i.transform[3]))*unit};});let text=items.map(x=>x.text).join(' '),usedOCR=false;
+ const nativeText=text;let raster=false;
+ if(ocr){
+  const ops=await page.getOperatorList();const hasImage=ops.fnArray.some(x=>[OPS.paintImageXObject,OPS.paintInlineImageXObject,OPS.paintImageMaskXObject,OPS.paintImageXObjectRepeat,OPS.paintImageMaskXObjectGroup].includes(x));raster=hasImage;
+  if(!items.length||(hasImage&&!/шра[йи]бман/i.test(text))){
+   try{const recognized=await ocrImpl(page,{ocrBin,pdfBytes:bytes});if(recognized.length){items=recognized;text=items.map(x=>x.text).join(' ');usedOCR=true;}}
+   catch{throw new PreparationError('DOCUMENT_OCR_UNAVAILABLE');}
+  }
+ }
+ usedOCR=usedOCR||!items.length;
+ pages.push({number:n,width:viewport.width,height:viewport.height,text,nativeText,items,ocr:usedOCR,raster,rotation:0,transform:viewport.transform});page.cleanup();}
  return pages;}finally{await doc.destroy();}
 }
-export function findPlacement(pages){
- const candidates=pages.flatMap(p=>p.items.filter(i=>/шрайбман/i.test(i.text)).map(i=>({p,i}))).reverse();
- for(const{p,i}of candidates){const neighborhood=p.items.filter(t=>Math.abs(t.y-i.y)<160&&Math.abs(t.x-i.x)<260).map(t=>t.text).join(' ');if(!/генеральн|осми|директор/i.test(neighborhood)||i.y>p.height*.55)continue;
- const ownColumn=i.x<p.width/2?0:p.width/2;
- const x=Math.min(ownColumn+145,p.width-140);const y=i.y-132;const size=40*72/25.4;
- if(y<36||x+size>p.width-20)continue;
- // Reserve a blank stamp area. The signature itself may cross the signature line.
- const overlap=p.items.some(t=>t.text.trim()&&t.y>y-2&&t.y-t.height<y+size&&t.x+t.width>x&&t.x<x+size);
- if(overlap)continue;
- return{page:p.number,stamp:{x,y,width:size,height:size},signature:{x:/_{3,}/.test(i.text)?i.x+5:Math.max(ownColumn+20,i.x-100),y:i.y+12,width:33.5*72/25.4},ocr:p.ocr};}
- throw new PreparationError('SIGNATURE_POSITION_UNCERTAIN');
+export function findPlacements(pages){
+ const candidates=pages.flatMap(p=>p.items.filter(i=>/шра[йи]бман/i.test(i.text)).map(i=>({p,i})));
+ const places=[];
+ for(const{p,i}of candidates){
+  const neighborhood=p.items.filter(t=>Math.abs(t.y-i.y)<160&&Math.abs(t.x-i.x)<260).map(t=>t.text).join(' ');
+  if(!/генеральн|осми|директор/i.test(neighborhood)||i.y>p.height*.55)continue;
+  if(p.ocr&&Number(i.confidence||0)<80)throw new PreparationError('SIGNATURE_POSITION_UNCERTAIN');
+  const ownColumn=i.x<p.width/2?0:p.width/2,x=Math.min(ownColumn+145,p.width-140),y=i.y-132,size=40*72/25.4;
+  if(y<36||x+size>p.width-20)throw new PreparationError('SIGNATURE_POSITION_UNCERTAIN');
+  if(p.items.some(t=>t.text.trim()&&t.y>y-2&&t.y-t.height<y+size&&t.x+t.width>x&&t.x<x+size))throw new PreparationError('SIGNATURE_POSITION_UNCERTAIN');
+  const place={page:p.number,stamp:{x,y,width:size,height:size},signature:{x:/_{3,}/.test(i.text)?i.x+5:Math.max(ownColumn+20,i.x-100),y:i.y+12,width:33.5*72/25.4},ocr:p.ocr,raster:p.raster};
+  if(places.some(a=>a.page===place.page&&Math.abs(a.stamp.x-x)<5&&Math.abs(a.stamp.y-y)<5))continue;
+  if(places.some(a=>a.page===place.page&&a.stamp.x<x+size&&a.stamp.x+size>x&&a.stamp.y<y+size&&a.stamp.y+size>y))throw new PreparationError('SIGNATURE_POSITION_UNCERTAIN');
+  places.push(place);
+ }
+ if(!places.length)throw new PreparationError('SIGNATURE_POSITION_UNCERTAIN');
+ return places;
 }
-async function existingBlueMarks(bytes,placement){
- const canvas=await import('@napi-rs/canvas');const {getDocument}=await import('pdfjs-dist/legacy/build/pdf.mjs');const doc=await getDocument({data:new Uint8Array(bytes),useSystemFonts:true,isEvalSupported:false}).promise;
- try{const p=await doc.getPage(placement.page),vp=p.getViewport({scale:1}),cv=canvas.createCanvas(Math.ceil(vp.width),Math.ceil(vp.height)),ctx=cv.getContext('2d');await p.render({canvasContext:ctx,viewport:vp}).promise;
-  const r=placement.stamp,x=Math.floor(Math.max(0,Math.min(r.x,placement.signature.x)-10)),y=Math.floor(Math.max(0,vp.height-(placement.signature.y+30))),w=Math.ceil(Math.min(vp.width-x,Math.max(r.x+r.width,placement.signature.x+placement.signature.width)-x+10)),h=Math.ceil(Math.min(vp.height-y,placement.signature.y+30-r.y));
-  const data=ctx.getImageData(x,y,w,h).data;let count=0;for(let i=0;i<data.length;i+=4)if(data[i+2]>70&&data[i+2]>data[i]*1.3&&data[i+2]>data[i+1]*1.05)count++;return count>30;
- }finally{await doc.destroy();}
+export const findPlacement=pages=>findPlacements(pages)[0];
+export function regionInk(data,width,height){
+ let blue=0,other=0;
+ for(let y=0;y<height;y++){
+  let run=0;const dark=[];
+  for(let x=0;x<width;x++){const i=(y*width+x)*4,r=data[i],g=data[i+1],b=data[i+2];
+   if(b>70&&b>r*1.3&&b>g*1.05)blue++;
+   if(Math.min(r,g,b)<150){run++;dark.push(x);}else run=0;
+  }
+  // Printed horizontal signing rules may cross the signature, unlike pen strokes.
+  let maxRun=0,current=0,last=-2;for(const x of dark){current=x===last+1?current+1:1;maxRun=Math.max(maxRun,current);last=x;}
+  if(maxRun<Math.max(40,width*.55))other+=dark.length;
+ }
+ return{blue,other};
 }
-export async function prepareDocument(bytes,name,{stamp,signature,fallbackEmail,loBin,ocr=true}={}){
+async function existingMarks(bytes,placements){
+ for(const n of new Set(placements.map(x=>x.page))){
+  const scale=2,img=PNG.sync.read(await renderPdfPage(bytes,n,{scale}));
+  for(const place of placements.filter(x=>x.page===n))for(const r of[place.stamp,place.signature]){
+   const x=Math.floor(Math.max(0,r.x*scale)),y=Math.floor(Math.max(0,img.height-(r.y+r.height)*scale)),w=Math.ceil(Math.min(img.width-x,r.width*scale)),h=Math.ceil(Math.min(img.height-y,r.height*scale));
+   if(w<1||h<1)throw new PreparationError('SIGNATURE_POSITION_UNCERTAIN');
+   const crop=new PNG({width:w,height:h});PNG.bitblt(img,crop,x,y,w,h,0,0);const ink=regionInk(crop.data,w,h);
+   if(ink.blue>30||((place.ocr||place.raster)&&ink.other>Math.max(80,w*h*.001)))throw new PreparationError('DOCUMENT_ALREADY_MARKED');
+  }
+ }
+}
+export async function prepareDocument(bytes,name,{stamp,signature,fallbackEmail,loBin,ocr=true,ocrBin}={}){
  if(!stamp||!signature)throw new PreparationError('MARK_ASSETS_UNAVAILABLE');
  const pdf=await convertToPdf(bytes,name,{loBin});
  if(/\/ByteRange\s*\[/.test(pdf.toString('latin1')))throw new PreparationError('DOCUMENT_ALREADY_DIGITALLY_SIGNED');
  const document=await PDFDocument.load(pdf);if(document.getSubject()?.includes('OSMI_AUTOMARK_'))throw new PreparationError('DOCUMENT_ALREADY_MARKED');
- const pages=await inspectPdf(pdf,{ocr}),recipient=extractRecipient(pages,fallbackEmail);if(pages.every(p=>!p.items.length))throw new PreparationError('SCANNED_SIGNATURE_REQUIRES_REVIEW');const place=findPlacement(pages);
- // Scans may already contain handwritten marks; do not overlay them blindly.
- if(place.ocr)throw new PreparationError('SCANNED_SIGNATURE_REQUIRES_REVIEW');
- if(await existingBlueMarks(pdf,place))throw new PreparationError('DOCUMENT_ALREADY_MARKED');
- const sigBytes=cropMark(signature),stampBytes=cropMark(stamp),sig=await document.embedPng(sigBytes),st=await document.embedPng(stampBytes),page=document.getPage(place.page-1);
- const sigHeight=place.signature.width*sig.height/sig.width;place.signature={...place.signature,y:place.signature.y-sigHeight,height:sigHeight};
+ const pages=await inspectPdf(pdf,{ocr,ocrBin}),recipient=extractRecipient(pages,fallbackEmail);if(pages.every(p=>!p.items.length))throw new PreparationError('SCANNED_SIGNATURE_REQUIRES_REVIEW');const placements=findPlacements(pages);
+ const sigBytes=cropMark(signature),stampBytes=cropMark(stamp),sig=await document.embedPng(sigBytes),st=await document.embedPng(stampBytes);
+ for(const place of placements){const sigHeight=place.signature.width*sig.height/sig.width;place.signature={...place.signature,y:place.signature.y-sigHeight,height:sigHeight};
  const collision=pages[place.page-1].items.some(t=>Math.abs(t.y-(place.signature.y+place.signature.height-12))>3&&t.text.trim()&&t.y>place.signature.y&&t.y-t.height<place.signature.y+place.signature.height&&t.x+t.width>place.signature.x&&t.x<place.signature.x+place.signature.width);if(collision)throw new PreparationError('SIGNATURE_POSITION_UNCERTAIN');
- page.drawImage(st,place.stamp);page.drawImage(sig,place.signature);
+ }
+ await existingMarks(pdf,placements);
+ for(const place of placements){const page=document.getPage(place.page-1),meta=pages[place.page-1];for(const[asset,r]of[[st,place.stamp],[sig,place.signature]])page.drawImage(asset,pdfImagePlacement(meta,r));}
  document.setSubject(`OSMI_AUTOMARK_${hash(pdf)}_${hash(stampBytes)}_${hash(sigBytes)}`);
  const email=Buffer.from(await document.save());const after=await inspectPdf(email);
- if(pages.some((p,i)=>!p.ocr&&p.text!==after[i]?.text))throw new PreparationError('DOCUMENT_TEXT_CHANGED');
- return{clean:pdf,email,recipient,placement:place,sourceHash:hash(bytes),cleanHash:hash(pdf),emailHash:hash(email),textHash:hash(pages.map(p=>p.text).join('').normalize('NFC').replace(/\s+/g,''))};
+ if(pages.some((p,i)=>p.nativeText!==after[i]?.nativeText))throw new PreparationError('DOCUMENT_TEXT_CHANGED');
+ return{clean:pdf,email,recipient,placement:placements[0],placements,sourceHash:hash(bytes),cleanHash:hash(pdf),emailHash:hash(email),textHash:hash(pages.map(p=>p.text).join('').normalize('NFC').replace(/\s+/g,''))};
+}
+
+export function pdfImagePlacement(page,rect){
+ if(!page.transform)return rect;
+ const[a,b,c,d,e,f]=page.transform,det=a*d-b*c,dx=rect.x-e,dy=page.height-rect.y-f,unit=Math.hypot(a,b);
+ return{...rect,x:(dx*d-dy*c)/det,y:(dy*a-dx*b)/det,width:rect.width/unit,height:rect.height/unit,rotate:degrees(page.rotation||0)};
 }
