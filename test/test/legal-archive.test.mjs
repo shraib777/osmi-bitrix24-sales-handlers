@@ -480,3 +480,17 @@ test('known file metadata batches are read-only, bounded and reject missing or e
  bad=true;await assert.rejects(api.readFiles(['1']),e=>e.code==='BITRIX_API_ERROR'&&e.operation==='disk.file.get'&&!e.message.includes('private-secret'));
  await assert.rejects(api.readFiles(['bad/id']),/INVALID_ARCHIVE_FILE/);
 });
+test('removing a history link during a warm capture cannot publish the next handoff',async()=>{
+ const f=await transferFixture();f.handoff.summaries=null;await f.handoff.process(19);
+ f.api.item.stageId=341;f.api.item.previousStageId=323;f.api.item.movedTime='2026-12-02T10:03:00Z';
+ f.api.onDownload=()=>{f.api.item[P+'PROJECT_HISTORY']=[];};
+ await assert.rejects(f.handoff.process(19),/HISTORY_LINK_REMOVED/);assert.equal(f.api.item.stageId,341);
+ assert.equal([...f.api.disk.values()].filter(x=>x.NAME.startsWith('handoff-')).length,1);
+});
+test('approval readiness and verified handoff pointer are published in the same write',async()=>{
+ const f=await contractSendFixture();f.handoff.summaries=null;
+ f.api.item.stageId=341;f.api.item.previousStageId=327;f.api.item.movedTime='2026-12-02T10:03:00Z';const start=f.api.calls.length;
+ const result=await f.handoff.process(19),ready=f.api.calls.slice(start).filter(c=>c.method==='rpa.item.update'&&c.params.fields[P+'PACKAGE_APPROVED_KEY']);
+ assert.equal(ready.length,1);assert.equal(ready[0].params.fields[P+'HANDOFF_RECEIPT_KEY'],result.receipt);
+ const receipt=[...f.api.disk.values()].find(x=>x.NAME===`handoff-${result.receipt}.json`);assert.ok(receipt);
+});
