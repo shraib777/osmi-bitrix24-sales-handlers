@@ -1,6 +1,6 @@
 import test from 'node:test';import assert from 'node:assert/strict';import {PDFDocument,StandardFonts} from 'pdf-lib';
 import {extractRecipient,recipientList,findPlacement,inspectPdf,prepareDocument,acceptedDocx} from '../../src/src/legal-document-prep.mjs';
-import {requestIssues,businessError,P} from '../../src/src/legal-policy.mjs';
+import {requestIssues,businessError,P,handoffStatus} from '../../src/src/legal-policy.mjs';
 import {preparationInput,packagePrepared,LegalConversationNotifications} from '../../src/src/legal-preparation-worker.mjs';
 import JSZip from 'jszip';
 test('contract email extraction excludes our own domain, keeps evidence and deduplicates all recipients',()=>{const r=extractRecipient([{number:3,text:'Документооборот: docs@client.test. ОСМИ-ИТ: buhgalter@osmi-it.ru'}],'contact@client.test');assert.equal(r.email,'docs@client.test');assert.equal(r.page,3);assert.deepEqual(recipientList(r.email,'DOCS@CLIENT.TEST','manager@osmi-it.ru'),['docs@client.test','manager@osmi-it.ru']);});
@@ -15,3 +15,5 @@ test('an existing digital signature is never overwritten',async()=>{await assert
 test('author gets later comments when task belongs to another role, historic comments and own replies are not replayed',async()=>{const i={id:1,stageId:325,createdBy:7},rows=[{id:1,userId:17,action:'comment',description:'Old'}],calls=[];const api={getItem:async()=>structuredClone(i),updateItem:async(_,f)=>Object.assign(i,f),call:async(m,p)=>calls.push({m,p})},controls={timeline:async()=>rows},lease={assert:async()=>{}};const w=new LegalConversationNotifications(api,lease,controls);await w.process(1);assert.equal(calls.length,0);rows.push({id:2,userId:17,action:'comment',description:'Need clarification'});await w.process(1);assert.equal(calls.length,1);assert.equal(calls[0].p.USER_ID,7);await w.process(1);assert.equal(calls.length,1);rows.push({id:3,userId:7,action:'comment',description:'Reply'});await w.process(1);assert.equal(calls.length,1);});
 
 test('malformed PDF failure stays inside the isolated parser',async()=>{const{prepareDocumentIsolated}=await import('../../src/src/legal-document-isolation.mjs');await assert.rejects(prepareDocumentIsolated(Buffer.from('%PDF-1.7 bad data'),'bad.pdf',{stamp:Buffer.from('x'),signature:Buffer.from('y')}),/DOCUMENT_PROCESSING_UNAVAILABLE/);});
+
+test('manager package check does not show stale client-approval status or technical codes',()=>{assert.match(handoffStatus(327),/проверка менеджером/);assert.doesNotMatch(handoffStatus(327),/согласие клиента|VERSION_KEY|CLIENT/);assert.match(handoffStatus(337),/подпись ГД в ЭДО/);});
