@@ -64,11 +64,12 @@ export function errorDetails(code,item={},operation,causeKind){
  };
  return rules[code]||{problem:'Не удалось завершить автоматическую обработку заявки. Точная причина пока не определена.',responsible:'Администратор автоматизации',next:'Обработка будет повторена автоматически. Если она не возобновится, администратору нужно проверить журнал обработчика. Повторно создавать заявку не нужно.'};
 }
-export function buildErrorMessage(item,code,{operation,causeKind}={}){
+export function formatErrorMessage(item,details){
  const type=Number(item[P+'DOCUMENT_TYPE']),kind=type===2415?label(item[P+'OTHER_TITLE'])||'Иной документ':TYPES[type]||'Документ';
  const title=label(item[P+'NAME']),counterparty=label(item[P+'COUNTERPARTY_NAME']);
- const details=errorDetails(code,item,operation,causeKind);
  const header=`${kind}${counterparty?' / '+counterparty:''} — заявка №${label(item.id,20)}`;
  const content=[header,...(title?[`Название: ${title}`]:[]),`Этап: ${errorStage(item)}`,`Что случилось: ${details.problem}`,`Что дальше: ${details.next}`,`Кто действует: ${details.responsible}`].join('\n');
  return{...details,content};
 }
+
+export const buildErrorMessage=(item,code,{operation,causeKind}={})=>formatErrorMessage(item,errorDetails(code,item,operation,causeKind));
