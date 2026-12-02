@@ -31,11 +31,13 @@ if [[ -L "$legal_share/registry" ]]; then unlink "$legal_share/registry"; fi
 mkdir -p "$legal_share/registry" "$legal_root/root/etc/libreoffice/registry"
 cp -a "$legal_share/.registry/." "$legal_share/registry/"
 cp -a "$legal_share/.registry/." "$legal_root/root/etc/libreoffice/registry/"
+mkdir -p "$legal_root/root/var/lib/libreoffice/share/prereg/bundled"
 node --input-type=module - "$legal_root/root" <<'JS'
 import fs from 'node:fs/promises';import path from 'node:path';
 const root=process.argv[2];
-async function rebase(dir){for(const e of await fs.readdir(dir,{withFileTypes:true})){const p=path.join(dir,e.name);if(e.isSymbolicLink()){const target=await fs.readlink(p);if(target.startsWith('/')){await fs.unlink(p);await fs.symlink(path.join(root,target.slice(1)),p);}}else if(e.isDirectory())await rebase(p);}}
+async function rebase(dir){for(const e of await fs.readdir(dir,{withFileTypes:true})){const p=path.join(dir,e.name);if(e.isSymbolicLink()){const target=await fs.readlink(p);if(target.startsWith('/')){await fs.unlink(p);await fs.symlink(path.join(root,target.slice(1)),p);}}else if(e.isDirectory())await rebase(p);else if(e.isFile()&&/(?:rc|\.ini|\.rdb|\.component|\.xcd)$/.test(e.name)){const bytes=await fs.readFile(p);if(!bytes.includes(0)){const text=bytes.toString('utf8');let relocated=text;for(const dir of ['usr','etc','var'])relocated=relocated.split('file:///'+dir+'/').join('file://'+root+'/'+dir+'/');if(relocated!==text)await fs.writeFile(p,relocated);}}}}
 await rebase(root);
+console.log('Legal converter: package links and bootstrap/configuration URLs relocated');
 JS
 cat > "$legal_root/soffice" <<EOF
 #!/usr/bin/env bash
