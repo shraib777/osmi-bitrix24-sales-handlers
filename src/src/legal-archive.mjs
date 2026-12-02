@@ -1,5 +1,5 @@
 import {LegalPreparationWorker,LegalConversationNotifications,packagePrepared} from './legal-preparation-worker.mjs';
-import {businessError, requestIssues} from './legal-policy.mjs';
+import {businessError, requestIssues,handoffStatus} from './legal-policy.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { LegalClientReview, ClientReviewError } from './legal-client-review.mjs';
 import { buildRoleSummary } from './legal-role-summary.mjs';
@@ -483,7 +483,7 @@ export class LegalHandoff {
       if(!target||Number(current.stageId)!==this.stageId)throw error;
       await this.controls.reportError(itemId,error);await this.controls.cancel(itemId,{dryRun:false});
       const check=await this.api.getItem(itemId);if(Number(check.stageId)===317)return{cancelled:true};if(Number(check.stageId)!==this.stageId||Number(check.previousStageId)!==from)throw new ArchiveError('ITEM_CHANGED_DURING_CAPTURE');
-      await this.lease.assert();await this.api.updateItem(itemId,{stageId:target});return{returned:true,from,target};
+      await this.lease.assert();await this.api.updateItem(itemId,{stageId:target,[P+'PROCESS_STATUS']:handoffStatus(target)});return{returned:true,from,target};
     }
   }
   async perform(itemId) {
@@ -537,7 +537,7 @@ export class LegalHandoff {
     if(Number(current.stageId)===317)return {cancelled:true};
     if(Number(current.stageId)!==this.stageId || Number(current.previousStageId)!==from || String(current.movedTime)!==moved || transferInput(current)!==input)throw new ArchiveError('ITEM_CHANGED_DURING_CAPTURE');
     await this.lease.assert();
-    await this.api.updateItem(itemId,{[P+'HANDOFF_RECEIPT_KEY']:id,[P+'TECH_ERROR']:'',[P+'TECH_ERROR_KEY']:''});
+    await this.api.updateItem(itemId,{[P+'HANDOFF_RECEIPT_KEY']:id,[P+'PROCESS_STATUS']:handoffStatus(target),[P+'TECH_ERROR']:'',[P+'TECH_ERROR_KEY']:''});
     await this.lease.assert();
     try { await this.api.updateItem(itemId,{stageId:target}); }
     catch(error) { if(Number((await this.api.getItem(itemId)).stageId)!==target)throw error; }
