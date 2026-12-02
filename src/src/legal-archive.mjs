@@ -1,3 +1,4 @@
+import {ArchiveRequestQueue,ArchiveReadScope} from './legal-archive-io.mjs';
 import {buildErrorMessage,safeErrorOperation,safeErrorCause,classifyBitrixFailure} from './legal-error-message.mjs';
 import {LegalControlWatcher} from './legal-control-watch.mjs';
 import {LegalEmailWorker,createSmtpEmailTransport,cancellationRequested} from './legal-email.mjs';
@@ -67,7 +68,7 @@ export function validateFileUrl(value, hosts) {
   return url;
 }
 
-export function createArchiveApi(webhook, { fetcher = fetch, intervalMs = 1250, extraHosts = [] } = {}) {
+export function createArchiveApi(webhook, { fetcher = fetch, intervalMs = 1250, extraHosts = [], requestQueue } = {}) {
   let base;
   try { base = new URL(webhook); } catch { throw new ArchiveError('MISSING_ARCHIVE_WEBHOOK'); }
   if (base.protocol !== 'https:' || base.hostname !== 'myosminozhka.bitrix24.ru' || !base.pathname.startsWith('/rest/') || base.search || base.hash || base.username || base.password) {
@@ -75,13 +76,10 @@ export function createArchiveApi(webhook, { fetcher = fetch, intervalMs = 1250, 
   }
   const baseUrl = webhook.replace(/\/[a-z0-9_.-]+\.json(?:\?.*)?$/i, '/').replace(/\/?$/, '/');
   const hosts = new Set([base.hostname, ...extraHosts]);
-  let queue = Promise.resolve();
-  let lastCall = 0;
+  const queue=requestQueue||new ArchiveRequestQueue({intervalMs});
   const api = {
     call(method, params) {
       const work = async () => {
-        await sleep(Math.max(0, intervalMs - (Date.now() - lastCall)));
-        lastCall = Date.now();
         try {
           const response = await fetcher(baseUrl + method + '.json', { method: 'POST',
             headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params),
@@ -96,9 +94,24 @@ export function createArchiveApi(webhook, { fetcher = fetch, intervalMs = 1250, 
           throw new ArchiveError('BITRIX_TRANSPORT_ERROR',{operation:method});
         }
       };
-      const result = queue.then(work, work);
-      queue = result.catch(() => {});
-      return result;
+      return queue.enqueue(work);
+    },
+    withPriority(priority,fn){return queue.run(priority,fn);},
+    async readFiles(ids){
+      const unique=[...new Set(ids.map(String))];
+      if(unique.some(id=>!/^\d+$/.test(id)))throw new ArchiveError('INVALID_ARCHIVE_FILE');
+      const results=[];
+      for(let offset=0;offset<unique.length;offset+=25){
+        const chunk=unique.slice(offset,offset+25),cmd=Object.fromEntries(chunk.map((id,n)=>[`f${n}`,`disk.file.get?id=${encodeURIComponent(id)}`]));
+        const response=await api.call('batch',{halt:false,cmd}),r=response.result;
+        if(!r||!r.result||!r.result_error)throw new ArchiveError('INVALID_DISK_RESPONSE');
+        for(const [n,id]of chunk.entries()){
+          const error=r.result_error[`f${n}`];
+          if(error)throw new ArchiveError('BITRIX_API_ERROR',{operation:'disk.file.get',causeKind:classifyBitrixFailure(error.error)});
+          const file=r.result[`f${n}`];if(!file||String(file.ID)!==id)throw new ArchiveError('INVALID_DISK_RESPONSE');results.push(file);
+        }
+      }
+      return results;
     },
     async getItem(id) { return (await api.call('rpa.item.get', { typeId: TYPE_ID, id })).result.item; },
     async updateItem(id, fields) { return api.call('rpa.item.update', { typeId: TYPE_ID, id, fields }); },
@@ -143,7 +156,28 @@ export function createArchiveApi(webhook, { fetcher = fetch, intervalMs = 1250, 
 export class DiskStore {
   constructor(api, rootFolderId) {
     if (!/^\d+$/.test(String(rootFolderId)) || Number(rootFolderId) < 2) throw new ArchiveError('INVALID_ARCHIVE_FOLDER');
-    this.api = api; this.root = String(rootFolderId);
+    this.api = api; this.root = String(rootFolderId);this.readScope=new ArchiveReadScope();
+  }
+  scoped(fn){return this.readScope.run(fn);}
+  async metadata(id){
+    const cache=this.readScope.get()?.metadata,key=String(id);
+    if(cache?.has(key))return cache.get(key);
+    const file=(await this.api.call('disk.file.get',{id:key})).result;
+    if(!file||String(file.ID)!==key)throw new ArchiveError('INVALID_DISK_RESPONSE');
+    cache?.set(key,file);return file;
+  }
+  async prefetch(folder,names){
+    const state=this.readScope.get();if(!state)return;
+    const files=[];for(const name of names){const file=await this.find(folder,name);if(file)files.push(file);}
+    await this.prefetchMetadata(files.map(f=>f.ID));
+    // Downloads do not consume REST request slots. Keep concurrency and memory bounded.
+    for(let n=0;n<files.length;n+=4)await Promise.all(files.slice(n,n+4).map(f=>this.readJson(f)));
+  }
+  async prefetchMetadata(ids){
+    const state=this.readScope.get();if(!state||!this.api.readFiles)return;
+    const missing=[...new Set(ids.map(String))].filter(id=>!state.metadata.has(id));
+    if(!missing.length)return;
+    const files=await this.api.readFiles(missing);for(const file of files)state.metadata.set(String(file.ID),file);
   }
   async children(id, filter = {}) {
     const result = []; let start = 0;
@@ -157,7 +191,11 @@ export class DiskStore {
     }
   }
   async find(id, name) {
-    const matches = (await this.children(id, { NAME: name })).filter(f => f.NAME === name);
+    const state=String(id)!==this.root?this.readScope.get():null;
+    const key=String(id);let files;
+    if(state){if(!state.folders.has(key))state.folders.set(key,await this.children(id));files=state.folders.get(key);}
+    else files=await this.children(id,{NAME:name});
+    const matches = files.filter(f => f.NAME === name);
     if (matches.length > 1) throw new ArchiveError('DUPLICATE_ARCHIVE_NAME');
     return matches[0];
   }
@@ -173,12 +211,17 @@ export class DiskStore {
     return String(folder.ID);
   }
   async read(file, maxBytes) {
-    const current = (await this.api.call('disk.file.get', { id: file.ID })).result;
+    const current = await this.metadata(file.ID);
     if (!active(current)) throw new ArchiveError('ARCHIVE_FILE_REMOVED');
     return this.api.download(current, maxBytes);
   }
   async readJson(file) {
-    try { return JSON.parse((await this.read(file, MAX_JSON_BYTES)).bytes.toString('utf8')); }
+    const state=this.readScope.get(),key=String(file.ID);
+    if(state?.json.has(key))return structuredClone(state.json.get(key));
+    try { const bytes=(await this.read(file, MAX_JSON_BYTES)).bytes,json=JSON.parse(bytes.toString('utf8'));
+      if(state&&state.jsonBytes+bytes.length<=8*1024*1024){state.json.set(key,json);state.jsonBytes+=bytes.length;}
+      return structuredClone(json);
+    }
     catch (e) { if (e instanceof ArchiveError) throw e; throw new ArchiveError('INVALID_ARCHIVE_RECORD'); }
   }
   async put(id, name, bytes) {
@@ -186,9 +229,13 @@ export class DiskStore {
     if (!file) {
       try { file = (await this.api.call('disk.folder.uploadFile', { id, data: { NAME: name },
         fileContent: upload(name, bytes), generateUniqueName: false })).result; }
-      catch { file = await this.find(id, name); if (!file) throw new ArchiveError('ARCHIVE_UPLOAD_FAILED'); }
+      catch { this.readScope.get()?.folders.delete(String(id));file = await this.find(id, name); if (!file) throw new ArchiveError('ARCHIVE_UPLOAD_FAILED'); }
+      const cached=this.readScope.get()?.folders.get(String(id));
+      if(cached&&!cached.some(f=>String(f.ID)===String(file.ID)))cached.push(file);
     }
     if (file.TYPE !== 'file' || String(file.PARENT_ID) !== String(id)) throw new ArchiveError('INVALID_ARCHIVE_FILE');
+    // A write is always verified from the server, including ambiguous recovery.
+    this.readScope.get()?.metadata.delete(String(file.ID));this.readScope.get()?.json.delete(String(file.ID));
     if (sha((await this.read(file)).bytes) !== sha(bytes)) throw new ArchiveError('ARCHIVE_HASH_MISMATCH');
     return file;
   }
@@ -284,7 +331,7 @@ export class LegalArchiver {
       if (existing) record = await this.store.readJson(existing);
       else await this.store.putJson(folder, name, record);
     }
-    const blob = (await this.api.call('disk.file.get', { id: record.blobId })).result;
+    const blob = await this.store.metadata(record.blobId);
     if (String(blob.PARENT_ID) !== String(folder)) throw new ArchiveError('ARCHIVE_BLOB_OUTSIDE_ITEM');
     const data = (await this.store.read(blob)).bytes;
     if (sha(data) !== record.sha256) throw new ArchiveError('ARCHIVE_HASH_MISMATCH');
@@ -381,7 +428,10 @@ export class LegalArchiver {
     spec.sources.forEach((s, i) => { fields[P + SOURCE_KEYS[s]] = String(refs[i][0].id); });
     await this.writeItem(item.id, fields);
   }
-  async process(item, { checkpointSpec, force = false } = {}) {
+  async process(item, options = {}) {
+    return this.store.scoped(()=>this.capture(item,options));
+  }
+  async capture(item, { checkpointSpec, force = false, shouldYield = () => false } = {}) {
     const last = this.observed.get(String(item.id));
     if (!force && last && last.key === observation(item) && Date.now() - last.at < 12 * 60 * 60 * 1000) return;
     await this.lease.assert();
@@ -397,9 +447,15 @@ export class LegalArchiver {
     const anyFiles = Object.keys(SOURCE_FIELDS).some(s => fileRefs(item[P + s]).length);
     if (!anyFiles) return;
     const folder = await this.store.folder(item.id);
+    const pairs=Object.keys(SOURCE_FIELDS).flatMap(slot=>fileRefs(item[P+slot]).map(file=>({slot,file})));
+    await this.store.prefetch(folder,pairs.flatMap(({slot,file})=>[`source-${slot}-${file.id}.json`,`history-${slot}-${file.id}.json`]));
+    const archived=[];
+    for(const {slot,file}of pairs){const saved=await this.store.find(folder,`source-${slot}-${file.id}.json`);if(saved){const r=await this.store.readJson(saved);if(/^\d+$/.test(String(r.blobId)))archived.push(r.blobId);}}
+    await this.store.prefetchMetadata(archived);
     const records = new Map();
     for (const slot of Object.keys(SOURCE_FIELDS)) for (const file of fileRefs(item[P + slot])) {
       records.set(`${slot}:${file.id}`, await this.history(item, slot, file, folder));
+      if(shouldYield())return{yielded:true};
     }
     const spec = checkpointSpec === undefined ? checkpointFor(item) : checkpointSpec;
     if (spec) await this.checkpoint(item, folder, spec, records);
@@ -521,6 +577,9 @@ export class LegalHandoff {
       }
       managerApprovalReceipt=key;
     }
+    return this.store.scoped(()=>this.finish(item,{itemId,target,from,input,moved,managerApprovalReceipt}));
+  }
+  async finish(item,{itemId,target,from,input,moved,managerApprovalReceipt}){
     const record=await this.archiver.process(item,{checkpointSpec:transferSpec(item),force:true});
     let current=await this.api.getItem(itemId);
     if(Number(current.stageId)!==this.stageId || Number(current.previousStageId)!==from || String(current.movedTime)!==moved || transferInput(current)!==input)throw new ArchiveError('ITEM_CHANGED_DURING_CAPTURE');
@@ -694,7 +753,10 @@ export function buildBillingActionUrl(item,code){
 
 export function startLegalArchiveFromEnv(env = process.env, { logger = console.log, apiFactory = createArchiveApi } = {}) {
   if (env.LEGAL_ARCHIVE_ENABLED !== 'true') return { enabled: false, stop: async () => {} };
-  const api = apiFactory(env.LEGAL_ARCHIVE_WEBHOOK_URL);
+  // Share the legal REST budget: 1.25 HTTP requests/sec total instead of
+  // independent archive (0.8/sec) and control (0.5/sec) queues. Control wins ties.
+  const requestQueue=new ArchiveRequestQueue({intervalMs:800});
+  const api = apiFactory(env.LEGAL_ARCHIVE_WEBHOOK_URL,{requestQueue});
   const store = new DiskStore(api, env.LEGAL_ARCHIVE_FOLDER_ID);
   const lease = new DiskLease(store);
   const archiver = new LegalArchiver(api, store, lease);
@@ -737,7 +799,7 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
   const handoffPollMs=Math.max(5000,Number(env.LEGAL_HANDOFF_POLL_MS||5000));
   if(!Number.isFinite(handoffPollMs))throw new ArchiveError('INVALID_HANDOFF_POLL');
   let stopped = false, timer, running, priorityTimer, priorityRunning, controlTimer, controlRunning, verified=false;
-  const locks=new Map();
+  const locks=new Map(),urgentItems=new Set();
   const locked=async(id,fn)=>{const key=String(id),next=(locks.get(key)||Promise.resolve()).catch(()=>{}).then(fn);locks.set(key,next);try{return await next;}finally{if(locks.get(key)===next)locks.delete(key);}};
   const log = fields => logger(JSON.stringify({ ...fields, component: 'legal_archive', aiEnabled: false }));
   const report=async(itemId,error)=>{
@@ -745,7 +807,7 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
     log({event:'item_error',itemId,code:error instanceof ArchiveError||error instanceof ClientReviewError?error.code:'UNEXPECTED_ERROR',operation:safeErrorOperation(error?.operation),causeKind:safeErrorCause(error?.causeKind)});
     if(feedbackEnabled){try{await controls.reportError(itemId,error instanceof ClientReviewError?new ArchiveError(error.code):error);}catch(e){log({event:'feedback_error',itemId,code:e instanceof ArchiveError?e.code:'UNEXPECTED_ERROR'});}}
   };
-  const controlApi=(cancellationEnabled||conversations)?apiFactory(env.LEGAL_ARCHIVE_WEBHOOK_URL,{intervalMs:2000}):null;
+  const controlApi=(cancellationEnabled||conversations)?apiFactory(env.LEGAL_ARCHIVE_WEBHOOK_URL,{requestQueue}):null;
   const controlControls=controlApi?new LegalProcessControls(controlApi,lease,{cancellationLocks}):null;
   const fastConversations=controlApi&&conversations?new LegalConversationNotifications(controlApi,lease,controlControls):null;
   const watcher=controlApi?new LegalControlWatcher(controlApi,lease,{controls:controlControls,conversations:fastConversations,cancelEnabled:cancellationEnabled,allow,onError:report}):null;
@@ -773,7 +835,8 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
             if(email)await emailAndAdvance(item.id);
             if(preparation)await preparation.process(item.id);
             if(conversations&&!watcher)await conversations.process(item.id);
-            await archiver.process(await api.getItem(item.id));
+            const archived=await archiver.process(await api.getItem(item.id),{shouldYield:()=>urgentItems.has(String(item.id))});
+            if(archived?.yielded)return;
             await billingLink(await api.getItem(item.id));
             if(summariesEnabled && ![315,317].includes(Number(current.stageId)))await summaries.update(item.id);
           });
@@ -792,8 +855,8 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
     if(!verified||!await lease.acquire())return;
     let start=0;
     for(;;){
-      const activeStages=[309,311,313,319,321,323,325,327,329,331,333,335,337,339,345,...(billingCode?[315]:[]),...[handoff?.stageId,review?.stageId].filter(Boolean)];
-      const priorityStages=summariesEnabled?activeStages:[...new Set([handoff?.stageId,review?.stageId,...(preparation?[325,331]:[]),...(email?[335,345]:[]),...(billingCode?[325,327,345,337,339,315]:[])].filter(Boolean))];
+      const activeStages=[309,311,313,319,321,323,325,327,329,331,333,335,337,339,345,...[handoff?.stageId,review?.stageId].filter(Boolean)];
+      const priorityStages=summariesEnabled?activeStages:[...new Set([handoff?.stageId,review?.stageId,...(preparation?[325,331]:[]),...(email?[335,345]:[]),...(billingCode?[325,327,345,337,339]:[])].filter(Boolean))];
       const page=await api.call('rpa.item.list',{typeId:TYPE_ID,filter:{stageId:priorityStages},start,order:{id:'ASC'}});
       if(!Array.isArray(page.result?.items))throw new ArchiveError('INVALID_HANDOFF_LIST');
       const prioritized=[...page.result.items].sort((a,b)=>(Number(b.stageId)===handoff?.stageId)-(Number(a.stageId)===handoff?.stageId));
@@ -802,13 +865,16 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
         // Never rely on a server-side filter alone before a mutation.
         if(!activeStages.includes(Number(item.stageId)))continue;
         if(allow.size&&!allow.has(String(item.id)))continue;
+        const urgent=Number(item.stageId)===handoff?.stageId||Number(item.stageId)===review?.stageId;
+        if(urgent)urgentItems.add(String(item.id));
         try{
           if(review&&Number(item.stageId)===review.stageId){const result=await locked(item.id,()=>review.process(item.id));if(result.transferred){if(feedbackEnabled)await controls.recover(item.id);log({event:'client_review_complete',itemId:item.id,target:result.target,manual:result.manual,changes:result.changes});}}
-          else if(handoff&&Number(item.stageId)===handoff.stageId){const result=await locked(item.id,()=>handoff.process(item.id));if(result.returned)log({event:'business_return',itemId:item.id,from:result.from,target:result.target});if(result.transferred){await billingLink(await api.getItem(item.id));log({event:'handoff_complete',itemId:item.id,from:result.from,target:result.target,files:result.files});}}
+          else if(handoff&&Number(item.stageId)===handoff.stageId){const started=Date.now();const result=await locked(item.id,()=>handoff.process(item.id));if(result.returned)log({event:'business_return',itemId:item.id,from:result.from,target:result.target});if(result.transferred){await billingLink(await api.getItem(item.id));log({event:'handoff_complete',itemId:item.id,from:result.from,target:result.target,files:result.files,durationMs:Date.now()-started});}}
           else await locked(item.id,async()=>{if(email)await emailAndAdvance(item.id);if(preparation)await preparation.process(item.id);if(conversations&&!watcher)await conversations.process(item.id);if(billingCode)await billingLink(await api.getItem(item.id));});
           if(summariesEnabled&&!String(item[P+'ROLE_SUMMARY']||'').startsWith(buildRoleSummary(item).text.split('\n')[0]+'\n'))await locked(item.id,()=>summaries.update(item.id));
         }
         catch(error){await report(item.id,error);}
+        finally{if(urgent)urgentItems.delete(String(item.id));}
       }
       if(stopped||page.next===undefined)break;
       if(Number(page.next)<=start)throw new ArchiveError('INVALID_PAGINATION');start=Number(page.next);
@@ -816,15 +882,15 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
   };
   const priorityTick=()=>{
     if(stopped)return;
-    priorityRunning=priority().catch(e=>log({event:'handoff_poll_error',code:e instanceof ArchiveError?e.code:'UNEXPECTED_ERROR'}))
+    priorityRunning=(api.withPriority?api.withPriority(-10,priority):priority()).catch(e=>log({event:'handoff_poll_error',code:e instanceof ArchiveError?e.code:'UNEXPECTED_ERROR'}))
       .finally(()=>{if(!stopped){priorityTimer=setTimeout(priorityTick,handoffPollMs);priorityTimer.unref?.();}});
   };
   const tick = () => {
     if (stopped) return;
-    running = once().catch(error => log({ event: 'poll_error', code: error instanceof ArchiveError ? error.code : 'UNEXPECTED_ERROR' }))
+    running = (api.withPriority?api.withPriority(10,once):once()).catch(error => log({ event: 'poll_error', code: error instanceof ArchiveError ? error.code : 'UNEXPECTED_ERROR' }))
       .finally(() => { if (!stopped) { timer = setTimeout(tick, pollMs); timer.unref?.(); } });
   };
-  const controlTick=()=>{if(stopped)return;controlRunning=(async()=>{if(verified)await watcher.poll();})().catch(e=>log({event:'control_poll_error',code:e instanceof ArchiveError?e.code:'UNEXPECTED_ERROR'})).finally(()=>{if(!stopped){controlTimer=setTimeout(controlTick,10000);controlTimer.unref?.();}});};
+  const controlTick=()=>{if(stopped)return;controlRunning=(async()=>{if(verified)await (controlApi.withPriority?controlApi.withPriority(-20,()=>watcher.poll()):watcher.poll());})().catch(e=>log({event:'control_poll_error',code:e instanceof ArchiveError?e.code:'UNEXPECTED_ERROR'})).finally(()=>{if(!stopped){controlTimer=setTimeout(controlTick,10000);controlTimer.unref?.();}});};
   if(watcher){controlTimer=setTimeout(controlTick,3000);controlTimer.unref?.();}
   timer = setTimeout(tick, 1000); timer.unref?.();
   if(handoff||review){priorityTimer=setTimeout(priorityTick,2000);priorityTimer.unref?.();}

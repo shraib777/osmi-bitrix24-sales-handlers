@@ -440,3 +440,43 @@ test('missing act returns to Anna with a business instruction instead of trappin
 test('clicking ready before automatic PDF generation returns to preparation, never creates a checking or sending task',async()=>{
  const f=await contractSendFixture();f.handoff.requirePrepared=true;f.handoff.businessReturns=true;f.controls.reportError=async()=>{};f.api.item.stageId=341;f.api.item.previousStageId=325;const r=await f.handoff.process(19);assert.equal(r.returned,true);assert.equal(r.target,325);assert.equal(f.api.item.stageId,325);
 });
+
+test('one transfer lists its archive folder once and batches known record metadata',async()=>{
+ const f=await transferFixture();f.handoff.summaries=null;await f.handoff.process(19);
+ const calls=f.api.calls.length;let batches=0;
+ f.api.readFiles=async ids=>{batches++;return ids.map(id=>structuredClone(f.api.disk.get(String(id))));};
+ f.api.item.stageId=341;f.api.item.previousStageId=323;f.api.item.movedTime='2026-12-02T10:03:00Z';
+ const r=await f.handoff.process(19);assert.equal(r.target,321);assert.ok(batches>=1);
+ const lists=f.api.calls.slice(calls).filter(c=>c.method==='disk.folder.getChildren'&&c.params.id!=='99');
+ assert.equal(lists.length,1);assert.ok(!lists[0].params.filter.NAME);
+});
+test('operation cache cannot hide corruption on a later transfer in the same worker',async()=>{
+ const f=await transferFixture();f.handoff.summaries=null;await f.handoff.process(19);
+ const blob=[...f.api.disk.values()].find(x=>x.NAME.startsWith('blob-'));f.api.data.set(blob.ID,Buffer.from('tampered after approval'));
+ f.api.item.stageId=341;f.api.item.previousStageId=323;f.api.item.movedTime='2026-12-02T10:03:00Z';
+ await assert.rejects(f.handoff.process(19),/ARCHIVE_HASH_MISMATCH/);assert.equal(f.api.item.stageId,341);
+ assert.equal([...f.api.disk.values()].filter(x=>x.NAME.startsWith('handoff-')).length,1);
+});
+test('background archival yields before checkpoint publication when a handoff is waiting',async()=>{
+ const f=await fixture();const r=await f.worker.process(structuredClone(f.api.item),{shouldYield:()=>true});
+ assert.equal(r.yielded,true);assert.ok(!f.api.item[P+'VERSION_KEY']);
+ assert.ok(!f.worker.observed.has('19'));
+ await f.process();assert.ok(f.api.item[P+'VERSION_KEY']);assert.equal(f.api.item[P+'PROJECT_HISTORY'].length,1);
+});
+test('read scope is discarded after failure and returned JSON objects do not mutate cache',async()=>{
+ const f=await fixture();const folder=await f.store.folder(19),file=await f.store.putJson(folder,'test.json',{v:1});
+ await f.store.scoped(async()=>{const r=await f.store.readJson(file);r.v=999;assert.equal((await f.store.readJson(file)).v,1);});
+ await assert.rejects(f.store.scoped(async()=>{await f.store.readJson(file);throw Error('abort');}),/abort/);
+ f.api.data.set(file.ID,Buffer.from('{"v":2}'));assert.equal((await f.store.readJson(file)).v,2);
+});
+test('known file metadata batches are read-only, bounded and reject missing or errored subresults',async()=>{
+ const requests=[];let bad=false;
+ const api=createArchiveApi('https://myosminozhka.bitrix24.ru/rest/1/synthetic/',{intervalMs:0,fetcher:async(_url,o)=>{
+  const p=JSON.parse(o.body);requests.push(p);const entries=Object.entries(p.cmd);assert.ok(entries.length<=25);
+  return Response.json({result:{result:Object.fromEntries(entries.map(([k,v])=>[k,{ID:new URLSearchParams(v.split('?')[1]).get('id')}])),result_error:bad?{f0:{error:'ACCESS_DENIED',error_description:'private-secret'}}:{}}});
+ }});
+ assert.equal((await api.readFiles(Array.from({length:28},(_,i)=>String(i+1)))).length,28);assert.equal(requests.length,2);
+ assert.ok(requests.every(p=>Object.values(p.cmd).every(v=>/^disk\.file\.get\?id=\d+$/.test(v))));
+ bad=true;await assert.rejects(api.readFiles(['1']),e=>e.code==='BITRIX_API_ERROR'&&e.operation==='disk.file.get'&&!e.message.includes('private-secret'));
+ await assert.rejects(api.readFiles(['bad/id']),/INVALID_ARCHIVE_FILE/);
+});
