@@ -1,3 +1,4 @@
+import {buildErrorMessage,safeErrorOperation,safeErrorCause,classifyBitrixFailure} from './legal-error-message.mjs';
 import {LegalControlWatcher} from './legal-control-watch.mjs';
 import {LegalPreparationWorker,LegalConversationNotifications,packagePrepared} from './legal-preparation-worker.mjs';
 import {businessError, requestIssues,handoffStatus} from './legal-policy.mjs';
@@ -23,7 +24,7 @@ const CHECKPOINTS = {
   327: { sources: ['CONTRACT_PACKAGE'], targets: ['PACKAGE_DOCUMENTS'], key: 'PACKAGE_VERSION_KEY' }
 };
 export class ArchiveError extends Error {
-  constructor(code) { super(code); this.name = 'ArchiveError'; this.code = code; }
+  constructor(code,{operation,causeKind}={}) { super(code); this.name = 'ArchiveError'; this.code = code; this.operation=safeErrorOperation(operation); this.causeKind=safeErrorCause(causeKind); }
 }
 export const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 export function stable(value) {
@@ -85,13 +86,13 @@ export function createArchiveApi(webhook, { fetcher = fetch, intervalMs = 1250, 
             headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params),
             redirect: 'error', signal: AbortSignal.timeout(25000) });
           const result = await response.json();
-          if (!response.ok || result.error) throw new ArchiveError('BITRIX_API_ERROR');
+          if (!response.ok || result.error) throw new ArchiveError('BITRIX_API_ERROR',{operation:method,causeKind:classifyBitrixFailure(result.error,response.status)});
           return result;
         } catch (error) {
           if (error instanceof ArchiveError) throw error;
           // A failed response does not prove that a write was rejected. Each
           // operation reconciles remote state on the next pass instead of retrying.
-          throw new ArchiveError('BITRIX_TRANSPORT_ERROR');
+          throw new ArchiveError('BITRIX_TRANSPORT_ERROR',{operation:method});
         }
       };
       const result = queue.then(work, work);
@@ -106,7 +107,7 @@ export function createArchiveApi(webhook, { fetcher = fetch, intervalMs = 1250, 
         validateFileUrl(url, hosts);
         let response;
         try { response = await fetcher(url, { redirect: 'manual', signal: AbortSignal.timeout(25000) }); }
-        catch { throw new ArchiveError('FILE_DOWNLOAD_FAILED'); }
+        catch { throw new ArchiveError('FILE_DOWNLOAD_FAILED',{operation:'file.download'}); }
         if (response.status >= 300 && response.status < 400) {
           const location = response.headers.get('location');
           await response.body?.cancel();
@@ -116,7 +117,7 @@ export function createArchiveApi(webhook, { fetcher = fetch, intervalMs = 1250, 
         }
         if (!response.ok || /text\/html/i.test(response.headers.get('content-type') || '')) {
           await response.body?.cancel();
-          throw new ArchiveError('INVALID_FILE_RESPONSE');
+          throw new ArchiveError('INVALID_FILE_RESPONSE',{operation:'file.download'});
         }
         const chunks = []; let total = 0;
         for await (const chunk of response.body) {
@@ -125,7 +126,7 @@ export function createArchiveApi(webhook, { fetcher = fetch, intervalMs = 1250, 
           chunks.push(chunk);
         }
         const bytes = Buffer.concat(chunks);
-        if (/^\s*<(?:!doctype html|html)/i.test(bytes.subarray(0, 100).toString())) throw new ArchiveError('INVALID_FILE_RESPONSE');
+        if (/^\s*<(?:!doctype html|html)/i.test(bytes.subarray(0, 100).toString())) throw new ArchiveError('INVALID_FILE_RESPONSE',{operation:'file.download'});
         const disposition = response.headers.get('content-disposition') || '';
         const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
         let name = /filename="?([^";]+)"?/i.exec(disposition)?.[1] || 'document';
@@ -582,10 +583,13 @@ export class LegalProcessControls {
     // A lost lease must stop this instance, not let it write alongside the owner.
     await this.lease.assert();
     let item = await this.api.getItem(itemId);
-    const signature = sha(stable({ code, input: fingerprint(item) }));
+    if([315,317].includes(Number(item.stageId)))return{skipped:true,reason:'closed_request'};
+    const operation=safeErrorOperation(error?.operation);
+    const causeKind=safeErrorCause(error?.causeKind);
+    const signature = sha(stable({ code, operation:operation||null,causeKind:causeKind||null, input: fingerprint(item) }));
     const previous = String(item[P + 'TECH_ERROR_KEY'] || '');
     let event = previous.startsWith(signature + ':') ? previous : `${signature}:${randomUUID()}:new`;
-    const message = businessError(code,item);
+    const message = buildErrorMessage(item,code,{operation,causeKind}).content;
     if (item[P + 'TECH_ERROR'] !== message || previous !== event) {
       await this.api.updateItem(itemId, { [P + 'TECH_ERROR']: message, [P + 'TECH_ERROR_KEY']: event });
     }
@@ -601,14 +605,15 @@ export class LegalProcessControls {
       for (const userId of new Set([1, authorId].filter(id => Number.isInteger(id) && id > 0))) {
         await this.lease.assert();
         await this.api.call('im.notify.system.add', { USER_ID: userId,
-          MESSAGE: `Заявка №${itemId}: ${message} [URL=https://myosminozhka.bitrix24.ru/rpa/item/57/${itemId}/]Открыть заявку[/URL]` });
+          MESSAGE: `${message}
+[URL=https://myosminozhka.bitrix24.ru/rpa/item/57/${itemId}/]Открыть заявку[/URL]` });
       }
     }
   }
   async recover(itemId) {
     const item = await this.api.getItem(itemId);
     if (!item[P + 'TECH_ERROR_KEY'] && !item[P + 'TECH_ERROR']) return;
-    await this.commentOnce(itemId, `[legal-recovered:${sha(String(item[P + 'TECH_ERROR_KEY']))}]`, 'Документ обработан. Работа по заявке продолжается.');
+    await this.commentOnce(itemId, `[legal-recovered:${sha(String(item[P + 'TECH_ERROR_KEY']))}]`, 'Автоматическая обработка заявки возобновлена. Предыдущее предупреждение снято.');
     await this.lease.assert();
     await this.api.updateItem(itemId, { [P + 'TECH_ERROR']: '', [P + 'TECH_ERROR_KEY']: '' });
   }
@@ -717,7 +722,7 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
   const log = fields => logger(JSON.stringify({ ...fields, component: 'legal_archive', aiEnabled: false }));
   const report=async(itemId,error)=>{
     const latest=await api.getItem(itemId);if([315,317].includes(Number(latest.stageId)))return;
-    log({event:'item_error',itemId,code:error instanceof ArchiveError||error instanceof ClientReviewError?error.code:'UNEXPECTED_ERROR'});
+    log({event:'item_error',itemId,code:error instanceof ArchiveError||error instanceof ClientReviewError?error.code:'UNEXPECTED_ERROR',operation:safeErrorOperation(error?.operation),causeKind:safeErrorCause(error?.causeKind)});
     if(feedbackEnabled){try{await controls.reportError(itemId,error instanceof ClientReviewError?new ArchiveError(error.code):error);}catch(e){log({event:'feedback_error',itemId,code:e instanceof ArchiveError?e.code:'UNEXPECTED_ERROR'});}}
   };
   const controlApi=(cancellationEnabled||conversations)?apiFactory(env.LEGAL_ARCHIVE_WEBHOOK_URL,{intervalMs:2000}):null;
