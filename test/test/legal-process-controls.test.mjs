@@ -22,7 +22,7 @@ class ControlApi {
   }
   async call(method, params) {
     this.calls.push({ method, params });
-    if (method === 'rpa.timeline.listForItem') return { result: { timeline: structuredClone(this.rows.slice(params.start, params.start + 50)) } };
+    if (method === 'rpa.timeline.listForItem') return { result: { timeline: structuredClone((params.order?.id==='DESC'?[...this.rows].sort((a,b)=>b.id-a.id):this.rows).slice(params.start, params.start + 50)) } };
     if (method === 'rpa.comment.add') {
       const row = { id: ++this.ids, typeId: 57, itemId: 19, action: 'comment', userId: 1, description: params.fields.description };
       this.rows.push(row);
@@ -132,4 +132,8 @@ test('old cancellation command cannot cancel a reopened request', async () => {
   a.item[P + 'CANCELLED_COMMAND_ID'] = String(a.rows[0].id);
   assert.equal((await a.controls.cancel(19, { dryRun: false })).reason, 'command_already_processed');
   assert.equal(writes(a).length, 0);
+});
+test('fast and archive controllers share cancellation lock and terminate each workflow once',async()=>{
+ const a=new ControlApi();a.command();a.workflow();const cancellationLocks=new Map();const fast=new LegalProcessControls(a,a.lease,{cancellationLocks}),archive=new LegalProcessControls(a,a.lease,{cancellationLocks});
+ const r=await Promise.all([fast.cancel(19,{dryRun:false}),archive.cancel(19,{dryRun:false})]);assert.ok(r.every(x=>x.cancelled));assert.equal(a.calls.filter(c=>c.method==='bizproc.workflow.terminate').length,1);assert.equal(cancellationLocks.size,0);
 });
