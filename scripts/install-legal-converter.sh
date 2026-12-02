@@ -41,7 +41,7 @@ console.log('Legal converter: package links and bootstrap/configuration URLs rel
 JS
 cat > "$legal_root/soffice" <<EOF
 #!/usr/bin/env bash
-export LD_LIBRARY_PATH="$legal_root/root/usr/lib/x86_64-linux-gnu:$legal_root/root/lib/x86_64-linux-gnu:$legal_root/root/usr/lib/libreoffice/program:\${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$legal_root/root/usr/lib/libreoffice/program:$legal_root/root/usr/lib/x86_64-linux-gnu:$legal_root/root/lib/x86_64-linux-gnu:\${LD_LIBRARY_PATH:-}"
 export FONTCONFIG_FILE="$legal_root/fonts.conf"
 exec "$legal_root/root/usr/lib/libreoffice/program/soffice" "\$@"
 EOF
