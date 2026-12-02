@@ -1,13 +1,14 @@
 import {buildErrorMessage,safeErrorOperation,safeErrorCause,classifyBitrixFailure} from './legal-error-message.mjs';
 import {LegalControlWatcher} from './legal-control-watch.mjs';
+import {LegalEmailWorker,createSmtpEmailTransport,cancellationRequested} from './legal-email.mjs';
 import {LegalPreparationWorker,LegalConversationNotifications,packagePrepared} from './legal-preparation-worker.mjs';
 import {businessError, requestIssues,handoffStatus} from './legal-policy.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { LegalClientReview, ClientReviewError } from './legal-client-review.mjs';
 import { buildRoleSummary } from './legal-role-summary.mjs';
 
-// Only the development RPA is enabled. No AI, email, automated approval
-// decisions, or public archive endpoints. Native human decisions remain native.
+// Only development RPA57. Email has its own explicit activation flag;
+// human approvals remain native. No public archive endpoints or generation AI.
 export const TYPE_ID = 57;
 export const P = 'UF_RPA_57_';
 const MAX_BYTES = 20 * 1024 * 1024;
@@ -37,7 +38,7 @@ export const fileRefs = value => (Array.isArray(value) ? value : [value]).filter
 export const businessContext = item => ({ ...Object.fromEntries(CONTEXT_FIELDS.map(k => [k, item[P + k] ?? null])),
   SOURCE_FILES: fileRefs(item[P + 'SOURCE_FILES']).map(f => String(f.id)),
   BASE_CONTRACT_FILE:fileRefs(item[P+'BASE_CONTRACT_FILE']).map(f=>String(f.id)) });
-export const packageContext = item => ({...businessContext(item),SIGNING_CHANNEL:item[P+'SIGNING_CHANNEL']??null,CONTRACT_EMAIL:item[P+'CONTRACT_EMAIL']||'',EMAIL_FILES:fileRefs(item[P+'EMAIL_FILES']).map(f=>String(f.id)),EDO_FILES:fileRefs(item[P+'EDO_FILES']).map(f=>String(f.id))});
+export const packageContext = item => ({...businessContext(item),MANAGER_EMAIL:item[P+'MANAGER_EMAIL']||'',SIGNING_CHANNEL:item[P+'SIGNING_CHANNEL']??null,CONTRACT_EMAIL:item[P+'CONTRACT_EMAIL']||'',EMAIL_FILES:fileRefs(item[P+'EMAIL_FILES']).map(f=>String(f.id)),EDO_FILES:fileRefs(item[P+'EDO_FILES']).map(f=>String(f.id))});
 const checkpointContext=(item,key)=>key==='PACKAGE_VERSION_KEY'?packageContext(item):businessContext(item);
 const typeLabels={'2401':'Исходящий NDA','2403':'ДС на сроки','2405':'ДС на работы','2407':'Договор на работы','2409':'Договор на поддержку','2411':'Договор на лицензию и токены','2413':'Гарантийное письмо','2415':'Иное','2417':'Счёт','2419':'Акт','2421':'Счёт + акт'};
 export function nativeLegalContext(item){
@@ -389,6 +390,9 @@ export class LegalArchiver {
       const matches = Array.isArray(users) ? users.filter(u => String(u.ID) === String(item.createdBy)) : [];
       if (matches.length !== 1 || !matches[0].EMAIL) throw new ArchiveError('AUTHOR_EMAIL_UNAVAILABLE');
       await this.writeItem(item.id, { [P + 'MANAGER_EMAIL']: matches[0].EMAIL });
+      const refreshed=await this.api.getItem(item.id);
+      if(fingerprint(refreshed)!==fingerprint({...item,[P+'MANAGER_EMAIL']:matches[0].EMAIL}))throw new ArchiveError('ITEM_CHANGED_DURING_CAPTURE');
+      item=refreshed;
     }
     const anyFiles = Object.keys(SOURCE_FIELDS).some(s => fileRefs(item[P + s]).length);
     if (!anyFiles) return;
@@ -473,9 +477,9 @@ export class LegalRoleSummaries {
 // this automatic stage; the next human task is created only after verified
 // archival, an immutable transfer receipt, and the recipient's summary exist.
 export class LegalHandoff {
-  constructor(api,store,lease,archiver,controls,summaries,{stageId,requirePrepared=false,businessReturns=false}={}) {
+  constructor(api,store,lease,archiver,controls,summaries,{stageId,requirePrepared=false,businessReturns=false,email=null}={}) {
     if(!Number.isInteger(stageId)||stageId<1)throw new ArchiveError('INVALID_HANDOFF_STAGE');
-    Object.assign(this,{api,store,lease,archiver,controls,summaries,stageId,requirePrepared,businessReturns});
+    Object.assign(this,{api,store,lease,archiver,controls,summaries,stageId,requirePrepared,businessReturns,email});
   }
   async process(itemId){
     try{return await this.perform(itemId);}catch(error){
@@ -496,8 +500,9 @@ export class LegalHandoff {
     if(!moved)throw new ArchiveError('HANDOFF_TIME_MISSING');
     validateTransfer(item);
     if(this.requirePrepared&&[325,331,327,333,335,345].includes(from)&&!packagePrepared(item))throw new ArchiveError('OUTGOING_VARIANTS_REQUIRED');
+    if(this.email&&[335,345].includes(from)){const sent=await this.email.process(itemId);if(!sent.sent)return{waiting:true,cancelled:sent.cancelled||false};}
     let managerApprovalReceipt;
-    if(from===345){
+    if(from===345||(this.email&&from===335)){
       const folder=await this.store.folder(itemId);
       const readApproval=async key=>{
         if(!/^[a-f0-9]{64}$/.test(String(key||'')))throw new ArchiveError('HANDOFF_MANAGER_RECEIPT_MISSING');
@@ -508,10 +513,10 @@ export class LegalHandoff {
       let key=item[P+'HANDOFF_RECEIPT_KEY'], approved=await readApproval(key);
       // A stage update can fail after writing this attempt's receipt. Follow its
       // original approval link so retries remain bound to the manager decision.
-      if(approved.from===345&&approved.target===target&&approved.requestedAt===moved&&approved.input===input){
+      if(approved.from===from&&approved.target===target&&approved.requestedAt===moved&&approved.input===input){
         key=approved.managerApprovalReceipt;approved=await readApproval(key);
       }
-      if(approved.schema!==1||approved.typeId!==TYPE_ID||String(approved.itemId)!==String(itemId)||approved.from!==327||approved.target!==345||approved.input!==input){
+      if(approved.schema!==1||approved.typeId!==TYPE_ID||String(approved.itemId)!==String(itemId)||approved.from!==(from===335?333:327)||approved.target!==from||approved.input!==input){
         throw new ArchiveError('HANDOFF_MANAGER_CONTEXT_CHANGED');
       }
       managerApprovalReceipt=key;
@@ -707,9 +712,24 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
   const handoffEnabled = env.LEGAL_HANDOFF_ENABLED === 'true';
   const summaries = summariesEnabled ? new LegalRoleSummaries(api,lease,controls) : null;
   const prepEnabled=env.LEGAL_DOCUMENT_PREP_ENABLED==='true';
-  const preparation=prepEnabled?new LegalPreparationWorker(api,store,lease,{stampId:env.LEGAL_STAMP_FILE_ID,signatureId:env.LEGAL_SIGNATURE_FILE_ID,stampHash:env.LEGAL_STAMP_SHA256,signatureHash:env.LEGAL_SIGNATURE_SHA256,loBin:env.LEGAL_SOFFICE_BIN||`${process.cwd()}/.legal-libreoffice/soffice`}):null;
+  const preparation=prepEnabled?new LegalPreparationWorker(api,store,lease,{stampId:env.LEGAL_STAMP_FILE_ID,signatureId:env.LEGAL_SIGNATURE_FILE_ID,stampHash:env.LEGAL_STAMP_SHA256,signatureHash:env.LEGAL_SIGNATURE_SHA256,copyEmail:env.LEGAL_AUTOMATIC_EMAIL_ENABLED==='true'?'buhgalter@osmi-it.ru':'',loBin:env.LEGAL_SOFFICE_BIN||`${process.cwd()}/.legal-libreoffice/soffice`}):null;
   const conversations=env.LEGAL_COMMENT_NOTIFICATIONS_ENABLED==='true'?new LegalConversationNotifications(api,lease,controls):null;
-  const handoff = handoffEnabled ? new LegalHandoff(api,store,lease,archiver,controls,summaries,{stageId:Number(env.LEGAL_HANDOFF_STAGE_ID),requirePrepared:prepEnabled,businessReturns:true}) : null;
+  const emailEnabled=env.LEGAL_AUTOMATIC_EMAIL_ENABLED==='true';
+  if(emailEnabled&&(!handoffEnabled||!cancellationEnabled||!prepEnabled))throw new ArchiveError('EMAIL_GUARDS_REQUIRED');
+  let email=null;
+  if(emailEnabled){let transport;try{transport=createSmtpEmailTransport(env);}catch{throw new ArchiveError('EMAIL_CONNECTION_REQUIRED');}
+    email=new LegalEmailWorker(api,store,lease,controls,{transport,approvedInput:transferInput,packageReady:packagePrepared});}
+  const emailAndAdvance=async id=>{
+    if(!email)return;const item=await api.getItem(id);if(![335,345].includes(Number(item.stageId)))return;
+    const result=await email.process(id);
+    // Paper delivery remains Anna's task; EDO waits for native upload confirmation.
+    if(result.sent&&String(item[P+'SIGNING_CHANNEL'])==='2425'){
+      const current=await api.getItem(id);
+      if(Number(current.stageId)!==Number(item.stageId)||transferInput(current)!==transferInput(item)||cancellationRequested(current,await controls.timeline(id)))return;
+      await lease.assert();try{await api.updateItem(id,{stageId:Number(env.LEGAL_HANDOFF_STAGE_ID)});}catch(e){if(Number((await api.getItem(id)).stageId)!==Number(env.LEGAL_HANDOFF_STAGE_ID))throw e;}
+    }
+  };
+  const handoff = handoffEnabled ? new LegalHandoff(api,store,lease,archiver,controls,summaries,{stageId:Number(env.LEGAL_HANDOFF_STAGE_ID),requirePrepared:prepEnabled,businessReturns:true,email}) : null;
   if(handoffEnabled&&!cancellationEnabled)throw new ArchiveError('HANDOFF_REQUIRES_CANCELLATION');
   const allow = new Set((env.LEGAL_ARCHIVE_ALLOWED_ITEM_IDS || '').split(',').filter(Boolean));
   const pollMs = Math.max(30000, Number(env.LEGAL_ARCHIVE_POLL_MS || 60000));
@@ -750,6 +770,7 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
             if (cancellationEnabled&&!watcher) await controls.cancel(item.id, { dryRun: false });
             const current=await api.getItem(item.id);
             if((handoff && Number(current.stageId)===handoff.stageId)||(review&&Number(current.stageId)===review.stageId))return;
+            if(email)await emailAndAdvance(item.id);
             if(preparation)await preparation.process(item.id);
             if(conversations&&!watcher)await conversations.process(item.id);
             await archiver.process(await api.getItem(item.id));
@@ -772,7 +793,7 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
     let start=0;
     for(;;){
       const activeStages=[309,311,313,319,321,323,325,327,329,331,333,335,337,339,345,...(billingCode?[315]:[]),...[handoff?.stageId,review?.stageId].filter(Boolean)];
-      const priorityStages=summariesEnabled?activeStages:[...new Set([handoff?.stageId,review?.stageId,...(preparation?[325,331]:[]),...(billingCode?[325,327,345,337,339,315]:[])].filter(Boolean))];
+      const priorityStages=summariesEnabled?activeStages:[...new Set([handoff?.stageId,review?.stageId,...(preparation?[325,331]:[]),...(email?[335,345]:[]),...(billingCode?[325,327,345,337,339,315]:[])].filter(Boolean))];
       const page=await api.call('rpa.item.list',{typeId:TYPE_ID,filter:{stageId:priorityStages},start,order:{id:'ASC'}});
       if(!Array.isArray(page.result?.items))throw new ArchiveError('INVALID_HANDOFF_LIST');
       const prioritized=[...page.result.items].sort((a,b)=>(Number(b.stageId)===handoff?.stageId)-(Number(a.stageId)===handoff?.stageId));
@@ -784,7 +805,7 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
         try{
           if(review&&Number(item.stageId)===review.stageId){const result=await locked(item.id,()=>review.process(item.id));if(result.transferred){if(feedbackEnabled)await controls.recover(item.id);log({event:'client_review_complete',itemId:item.id,target:result.target,manual:result.manual,changes:result.changes});}}
           else if(handoff&&Number(item.stageId)===handoff.stageId){const result=await locked(item.id,()=>handoff.process(item.id));if(result.returned)log({event:'business_return',itemId:item.id,from:result.from,target:result.target});if(result.transferred){await billingLink(await api.getItem(item.id));log({event:'handoff_complete',itemId:item.id,from:result.from,target:result.target,files:result.files});}}
-          else await locked(item.id,async()=>{if(preparation)await preparation.process(item.id);if(conversations&&!watcher)await conversations.process(item.id);if(billingCode)await billingLink(await api.getItem(item.id));});
+          else await locked(item.id,async()=>{if(email)await emailAndAdvance(item.id);if(preparation)await preparation.process(item.id);if(conversations&&!watcher)await conversations.process(item.id);if(billingCode)await billingLink(await api.getItem(item.id));});
           if(summariesEnabled&&!String(item[P+'ROLE_SUMMARY']||'').startsWith(buildRoleSummary(item).text.split('\n')[0]+'\n'))await locked(item.id,()=>summaries.update(item.id));
         }
         catch(error){await report(item.id,error);}

@@ -378,8 +378,27 @@ async function managerApprovedSendFixture(){
  const f=await contractSendFixture();f.api.item.stageId=341;f.api.item.previousStageId=327;f.api.item.movedTime='2026-12-01T10:01:00+03:00';
  await f.handoff.process(19);f.api.item.stageId=341;f.api.item.previousStageId=345;f.api.item.movedTime='2026-12-01T10:02:00+03:00';return f;
 }
+test('enabled email gate holds the EDO signing task until SMTP acceptance',async()=>{
+ const f=await managerApprovedSendFixture();let calls=0;
+ f.handoff.email={process:async()=>{calls++;return{held:true};}};
+ assert.equal((await f.handoff.process(19)).waiting,true);assert.equal(calls,1);assert.equal(f.api.item.stageId,341);
+ assert.ok(!f.api.calls.some(c=>c.method==='rpa.item.update'&&c.params.fields.stageId===337));
+ f.handoff.email={process:async()=>({sent:true})};assert.equal((await f.handoff.process(19)).target,337);
+});
+test('email cancellation result cannot advance to GD signing',async()=>{
+ const f=await managerApprovedSendFixture();f.handoff.email={process:async()=>({cancelled:true})};
+ assert.deepEqual(await f.handoff.process(19),{waiting:true,cancelled:true});assert.equal(f.api.item.stageId,341);
+});
+test('billing email handoff retains the manager approval receipt on retry',async()=>{
+ const f=await transferFixture();f.handoff.summaries=null;delete f.api.item[P+'LEGAL_PROJECT'];f.api.item[P+'DOCUMENT_TYPE']='2421';f.api.item[P+'SIGNING_CHANNEL']='2423';f.api.attach('INVOICE_FILE','Test invoice');f.api.attach('ACT_FILE','Test act');
+ f.api.item.previousStageId=331;assert.equal((await f.handoff.process(19)).target,333);
+ f.api.item.stageId=341;f.api.item.previousStageId=333;f.api.item.movedTime='2026-12-02T10:01:00+03:00';assert.equal((await f.handoff.process(19)).target,335);
+ f.api.item.stageId=341;f.api.item.previousStageId=335;f.api.item.movedTime='2026-12-02T10:02:00+03:00';f.handoff.email={process:async()=>({sent:true})};
+ const update=f.api.updateItem.bind(f.api);let fail=true;f.api.updateItem=async(id,fields)=>{if(fields.stageId===337&&fail){fail=false;throw new ArchiveError('BITRIX_TRANSPORT_ERROR');}return update(id,fields);};
+ await assert.rejects(f.handoff.process(19),/BITRIX_TRANSPORT_ERROR/);assert.equal((await f.handoff.process(19)).target,337);
+});
 test('changed recipient or consent cannot reuse an unchanged package approval',async()=>{
- for(const field of ['CONTRACT_EMAIL','CLIENT_PROOF']){
+ for(const field of ['CONTRACT_EMAIL','CLIENT_PROOF','MANAGER_EMAIL']){
   const f=await managerApprovedSendFixture();f.api.item[P+field]='Changed after manager review';
   await assert.rejects(f.handoff.process(19),/HANDOFF_(MANAGER_CONTEXT|PACKAGE_VERSION)_CHANGED/);assert.equal(f.api.item.stageId,341);
  }
