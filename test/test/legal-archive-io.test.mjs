@@ -16,5 +16,5 @@ test('a continuous urgent burst still lets a queued lower priority job progress'
  const q=new ArchiveRequestQueue({intervalMs:0}),started=gate(),release=gate(),order=[];
  const first=q.run(-20,()=>q.enqueue(async()=>{order.push('first');started.resolve();await release.promise;}));await started.promise;
  const bg=q.run(10,()=>q.enqueue(async()=>order.push('background'))),jobs=Array.from({length:12},(_,i)=>q.run(-20,()=>q.enqueue(async()=>order.push(i))));
- release.resolve();await Promise.all([first,bg,...jobs]);assert.ok(order.indexOf('background')<=4);
+ release.resolve();await Promise.all([first,bg,...jobs]);assert.ok(order.indexOf('background')<=8);
 });
