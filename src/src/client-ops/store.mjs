@@ -10,10 +10,16 @@ export async function openStore(filename) {
   const read = db.prepare('SELECT value FROM ops_records WHERE kind=? AND id=?');
   const all = db.prepare('SELECT value FROM ops_records WHERE kind=? ORDER BY id');
   const put = db.prepare('INSERT INTO ops_records(kind,id,value) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET value=excluded.value');
+  const sourceMeta = db.prepare("SELECT json_remove(value, '$.data') AS value, length(CAST(value AS BLOB)) AS bytes FROM ops_records WHERE kind='sourceInbox' AND id=?");
+  const sourceMetas = db.prepare("SELECT json_remove(value, '$.data') AS value, length(CAST(value AS BLOB)) AS bytes FROM ops_records WHERE kind='sourceInbox' ORDER BY id");
+  const patchSource = db.prepare("UPDATE ops_records SET value=json_patch(value, ?) WHERE kind='sourceInbox' AND id=?");
+  const metadata = row => row ? { ...JSON.parse(row.value), serializedBytes: row.bytes } : null;
   let depth = 0;
   return {
     get(kind, id) { const row = read.get(kind, String(id)); return row ? JSON.parse(row.value) : null; },
     list(kind) { return all.all(kind).map(row => JSON.parse(row.value)); },
+    sourceMetadata(id) { return id === undefined ? [...sourceMetas.iterate()].map(metadata) : metadata(sourceMeta.get(String(id))); },
+    patchSource(id, changes) { patchSource.run(JSON.stringify(changes), String(id)); },
     put(kind, id, value) { put.run(kind, String(id), JSON.stringify(value)); return value; },
     transaction(fn) {
       if (depth) return fn();

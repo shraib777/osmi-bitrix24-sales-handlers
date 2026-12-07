@@ -130,7 +130,7 @@ export async function collectGoogleMail(store, api, account, { now = Date.now(),
     for (const candidate of page.messages || []) {
       seen++;
       const id = `${account}:${candidate.id}`;
-      if (store.get('sourceInbox', id)) continue;
+      if (store.sourceMetadata(id)) continue;
       const data = await api.message(account, candidate.id);
       if (data.id !== candidate.id || !data.threadId) throw fail('GMAIL_MESSAGE_ID_UNCONFIRMED');
       store.transaction(() => {
