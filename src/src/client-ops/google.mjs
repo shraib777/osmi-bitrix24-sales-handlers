@@ -109,6 +109,15 @@ export class GoogleReadAPI {
   file(account, fileId) { return this.get(account, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,modifiedTime,version,webViewLink,capabilities(canDownload)&supportsAllDrives=true`); }
 }
 
+export async function probeGoogleServices(api, account, at = Date.now()) {
+  const start = new Date(at).toISOString(), end = new Date(at + 7 * 86400_000).toISOString();
+  const reads = await Promise.allSettled([
+    api.events(account, 'primary', start, end),
+    api.get(account, 'https://www.googleapis.com/drive/v3/files?pageSize=1&fields=files(id,mimeType)&q=trashed%3Dfalse&supportsAllDrives=true&includeItemsFromAllDrives=true')
+  ]);
+  return Object.fromEntries(reads.map((r, i) => [i ? 'drive' : 'calendar', r.status === 'fulfilled' ? { state: 'read_verified', sampleCount: (i ? r.value.files : r.value.items)?.length || 0 } : { state: 'error', code: /^[A-Z_]+$/.test(r.reason?.code || '') ? r.reason.code : 'GOOGLE_READ_UNCONFIRMED' }]));
+}
+
 export async function collectGoogleMail(store, api, account, { now = Date.now(), limit = 100 } = {}) {
   const key = 'gmail:' + account, cursor = store.get('sourceCursor', key);
   const since = cursor?.scanSince || cursor?.checkedThrough || new Date(now - 86400_000).toISOString();

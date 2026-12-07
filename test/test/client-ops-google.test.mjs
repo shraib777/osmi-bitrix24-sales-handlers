@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { openStore } from '../../src/src/client-ops/store.mjs';
-import { TokenVault, GoogleOAuth, GoogleReadAPI, GOOGLE_SCOPES, collectGoogleMail } from '../../src/src/client-ops/google.mjs';
+import { TokenVault, GoogleOAuth, GoogleReadAPI, GOOGLE_SCOPES, collectGoogleMail, probeGoogleServices } from '../../src/src/client-ops/google.mjs';
 
 const setup = async (fetchImpl = async () => { throw Error('NETWORK_NOT_EXPECTED'); }) => {
   const store = await openStore(':memory:');
@@ -95,4 +95,11 @@ test('failed message fetch leaves cursor behind and restart deduplicates persist
   assert.equal(store.get('sourceCursor', 'gmail:manager@osmi.example'), null);
   broken = false; await collectGoogleMail(store, api, 'manager@osmi.example', opts);
   assert.equal(store.list('sourceInbox').length, 2);
+});
+
+test('calendar and Drive verification stay independent and never return document bodies or tokens', async () => {
+  const api = { events: async () => ({ items: [{ summary: 'private meeting' }] }), get: async () => { throw Object.assign(Error('contains private detail'), { code: 'GOOGLE_ACCESS_REQUIRED' }); } };
+  const result = await probeGoogleServices(api, 'manager@osmi.example', Date.parse('2026-12-07T10:00:00Z'));
+  assert.deepEqual(result, { calendar: { state: 'read_verified', sampleCount: 1 }, drive: { state: 'error', code: 'GOOGLE_ACCESS_REQUIRED' } });
+  assert.equal(JSON.stringify(result).includes('private'), false);
 });
