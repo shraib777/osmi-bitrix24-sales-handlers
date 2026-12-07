@@ -34,13 +34,13 @@ test('incomplete/refused response is never accepted as valid extracted facts', a
   }
 });
 
-test('source normalization decodes mail, excludes authentication codes and holds long meetings', () => {
+test('mail normalization excludes authentication codes; native Tolk never enters re-summarization', () => {
   const email = { source: 'gmail', data: { payload: { mimeType: 'text/plain', headers: [{ name: 'Subject', value: 'Новый проект' }], body: { data: Buffer.from('Нужен агент. sk-proj-0123456789abcdefghijk').toString('base64url') } } } };
   assert.match(sourceText(email).text, /Нужен агент/);
   assert.equal(sourceText(email).text.includes('0123456789'), false);
   email.data.payload.headers[0].value = 'Код подтверждения';
   assert.equal(sourceText(email).skipped, 'AUTHENTICATION_MESSAGE_EXCLUDED');
-  assert.equal(sourceText({ source: 'kontur_tolk', data: { artifacts: { transcriptionV2: { tracks: [{ text: 'а'.repeat(30_000) }] } } } }).skipped, 'LONG_SOURCE_NEEDS_CHUNKING');
+  assert.equal(sourceText({ source: 'kontur_tolk', data: { artifacts: { transcriptionV2: { tracks: [{ text: 'а'.repeat(30_000) }] } } } }).skipped, 'USE_NATIVE_TOLK_RESULTS');
 });
 
 test('analysis keeps source permissions, tentative time and citation without creating CRM/task/chat effects', async t => {
@@ -115,8 +115,8 @@ test('historical meeting backlog cannot starve the mailbox or document source', 
   await processSources(store, model, { limit: 1 });
   assert.equal(store.get('sourceInbox', 'gmail1').state, 'analyzed_context_pending');
   await processSources(store, model, { limit: 1 });
-  assert.equal(store.list('sourceAnalysis').length, 3);
-  assert.equal(store.get('modelScheduler', 'cursor').lastSource, 'kontur_tolk');
+  assert.equal(store.list('sourceAnalysis').length, 2);
+  assert.equal(seen.length, 2); // Native meetings never enter the paid summarizer.
 });
 
 test('large persisted backlog recovers within a 64MB JS heap without loading source bodies', async t => {

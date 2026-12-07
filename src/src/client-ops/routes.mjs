@@ -7,6 +7,7 @@ import { pollBot } from './bot.mjs';
 import { TokenVault, GoogleOAuth, GoogleReadAPI, collectGoogleMail, probeGoogleServices } from './google.mjs';
 import { TolkReadAPI, collectTolk, collectDocumentChannel } from './sources.mjs';
 import { OpenAIAnalysis, processSources, recoverAnalysis } from './analysis.mjs';
+import { materializeNativeMeetings } from './tolk-native.mjs';
 
 function equal(a, b) { const x = Buffer.from(a || ''), y = Buffer.from(b || ''); return x.length === y.length && timingSafeEqual(x, y); }
 
@@ -42,7 +43,7 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
     };
     app.get('/client-ops/health', (_req, res) => res.json({ ok: true, mode: env.CLIENT_OPS_MODE, liveConnected: Boolean(live && api) }));
     app.get('/client-ops/v1/status', authorize, (_req, res) => {
-      res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.sourceMetadata().reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, analysis: { connected: Boolean(analysis), records: store.list('sourceAnalysis').length, budget: store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 }, externalActionsEnabled: false }, rpaUsed: false });
+      res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.sourceMetadata().reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, nativeMeetings: store.count('nativeMeeting'), analysis: { connected: Boolean(analysis), records: store.count('sourceAnalysis'), budget: store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 }, externalActionsEnabled: false }, rpaUsed: false });
     });
     app.post('/client-ops/v1/google/probe', authorize, async (req, res) => {
       try {
@@ -54,7 +55,7 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
       } catch (error) { res.status(400).json({ ok: false, code: /^[A-Z_]+$/.test(error.message) ? error.message : 'GOOGLE_PROBE_FAILED' }); }
     });
     app.get('/client-ops/v1/analysis/diagnostics', authorize, (_req, res) => {
-      res.set('cache-control', 'no-store').json({ ok: true, accepted: store.list('sourceAnalysis').length, rejected: store.list('rejectedAnalysis').map(row => ({ id: row.id, code: row.code, diagnostics: row.diagnostics })), held: store.sourceMetadata().filter(row => row.state === 'analysis_held').reduce((counts, row) => { counts[row.holdCode] = (counts[row.holdCode] || 0) + 1; return counts; }, {}) });
+      res.set('cache-control', 'no-store').json({ ok: true, accepted: store.count('sourceAnalysis'), rejected: store.list('rejectedAnalysis').map(row => ({ id: row.id, code: row.code, diagnostics: row.diagnostics })), held: store.sourceMetadata().filter(row => row.state === 'analysis_held').reduce((counts, row) => { counts[row.holdCode] = (counts[row.holdCode] || 0) + 1; return counts; }, {}) });
     });
     app.get('/client-ops/oauth/google/callback', async (req, res) => {
       res.set({ 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'none'; frame-ancestors 'none'" });
@@ -112,6 +113,7 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
           try { store.put('sourceHealth', source, { source, ...await collect(), checkedAt: new Date().toISOString() }); }
           catch { store.put('sourceHealth', source, { source, state: 'error', checkedAt: new Date().toISOString(), code: 'CHECK_SOURCE_ACCESS_OR_CURSOR' }); }
         }
+        if (live) materializeNativeMeetings(store);
         if (live && analysis && env.CLIENT_OPS_ANALYSIS_ENABLED === 'true') await processSources(store, analysis, { dailyTokens: Number(env.CLIENT_OPS_ANALYSIS_DAILY_TOKENS || 100_000), lifetimeTokens: Number(env.CLIENT_OPS_ANALYSIS_LIFETIME_TOKENS || 500_000) });
       })().catch(() => { console.error(JSON.stringify({ event: 'client_ops.cycle_failed', code: 'CHECK_ACCESS_OR_PENDING_ACTIONS' })); }).finally(() => { running = null; });
       await running;

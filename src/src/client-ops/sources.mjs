@@ -28,12 +28,15 @@ export async function collectTolk(store, api, { now = Date.now() } = {}) {
   const cursor = store.get('sourceCursor', 'tolk') || {};
   const page = await api.recordings(cursor.pageToken);
   if (!Array.isArray(page.entities)) throw fail('TOLK_RECORDINGS_FORMAT_UNCONFIRMED');
-  for (const recording of page.entities) {
+  const latest = cursor.pageToken ? await api.recordings() : null;
+  if (latest && !Array.isArray(latest.entities)) throw fail('TOLK_RECORDINGS_FORMAT_UNCONFIRMED');
+  const recordings = [...new Map([...(latest?.entities || []), ...page.entities].map(r => [r.key, r])).values()];
+  for (const recording of recordings) {
     if (!recording.key) throw fail('TOLK_RECORDING_KEY_REQUIRED');
     const id = 'tolk:' + recording.key;
     const prior = store.sourceMetadata(id);
     const metadataVersion = digest(recording);
-    if (prior?.metadataVersion === metadataVersion && prior.state !== 'pending_artifacts') continue;
+    if (prior?.metadataVersion === metadataVersion && !['pending_artifacts', 'native_results_pending'].includes(prior.state)) continue;
     const artifacts = await api.artifacts(recording.key);
     const transcript = artifacts?.transcriptionV2;
     const ready = Boolean(transcript && typeof transcript === 'object' && Array.isArray(transcript.tracks) && transcript.tracks.length);
@@ -41,7 +44,7 @@ export async function collectTolk(store, api, { now = Date.now() } = {}) {
     store.put('sourceInbox', id, { id, source: 'kontur_tolk', sourceId: recording.key, sourceVersion: digest({ recording, artifacts }), metadataVersion, observedAt: new Date(now).toISOString(), data: { recording, artifacts }, acl: { actualParticipants: participants, unresolvedAttendees: participants.filter(p => !p.email).length, requiresB24IdentityMapping: true }, state: ready ? 'pending_processing' : 'pending_artifacts' });
   }
   // Pending artifacts can fall out of the newest page; revisit them independently.
-  for (const pending of store.sourceMetadata().filter(x => x.source === 'kontur_tolk' && x.state === 'pending_artifacts' && !page.entities.some(r => r.key === x.sourceId)).slice(0, 10)) {
+  for (const pending of store.sourceMetadata().filter(x => x.source === 'kontur_tolk' && ['pending_artifacts', 'native_results_pending'].includes(x.state) && !recordings.some(r => r.key === x.sourceId)).slice(0, 10)) {
     const artifacts = await api.artifacts(pending.sourceId);
     if (Array.isArray(artifacts?.transcriptionV2?.tracks) && artifacts.transcriptionV2.tracks.length) {
       const saved = store.get('sourceInbox', pending.id);
@@ -50,7 +53,7 @@ export async function collectTolk(store, api, { now = Date.now() } = {}) {
   }
   if (page.nextPageToken && page.nextPageToken === cursor.pageToken) throw fail('TOLK_PAGINATION_STALLED');
   store.put('sourceCursor', 'tolk', { pageToken: page.nextPageToken || null, checkedAt: new Date(now).toISOString(), coverage: page.nextPageToken ? 'scan_in_progress' : 'list_scan_complete' });
-  return { state: 'collected_pending_processing', checked: page.entities.length, morePages: Boolean(page.nextPageToken) };
+  return { state: 'collected_pending_processing', checked: recordings.length, morePages: Boolean(page.nextPageToken), latestOverlapChecked: Boolean(latest) };
 }
 
 export async function collectDocumentChannel(store, api, { dialogId = 'chat49101', now = Date.now(), maxPages = 4 } = {}) {
