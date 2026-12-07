@@ -1,0 +1,89 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { openStore } from '../../src/src/client-ops/store.mjs';
+import { OpenAIAnalysis, sourceText, processSources, recoverAnalysis } from '../../src/src/client-ops/analysis.mjs';
+
+const result = () => ({ category: 'project', summary: 'Запрошены макеты.', facts: [], commitments: [{ action: 'прислать макеты', person: 'PM', timeExpression: 'завтра утром', tentative: true, quote: 'Постараюсь прислать макеты завтра утром' }], openQuestions: [], requiresContext: true });
+const text = 'Постараюсь прислать макеты завтра утром';
+const row = { id: 'm1', source: 'bitrix_documents', sourceId: '1', sourceVersion: 'v1', data: { message: { text } }, acl: { preserveSourcePermissions: true }, observedAt: '2026-12-07T10:00:00Z', state: 'pending_processing' };
+const ok = value => ({ ok: true, json: async () => ({ id: 'response1', status: 'completed', usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 }, output: [{ content: [{ type: 'output_text', text: JSON.stringify(value) }] }] }) });
+const setup = async t => { const store = await openStore(':memory:'); t.after(() => store.close()); store.put('sourceInbox', row.id, row); return store; };
+
+test('direct OpenAI calls cannot redirect the key and do not store responses or offer tools', async () => {
+  let captured;
+  const model = new OpenAIAnalysis({ apiKey: 'secret', fetchImpl: async (url, opts) => { captured = { url, opts, body: JSON.parse(opts.body) }; return ok(result()); } });
+  const value = await model.analyze(text);
+  assert.equal(value.value.commitments[0].tentative, true);
+  assert.equal(captured.url, 'https://api.openai.com/v1/responses');
+  assert.equal(captured.opts.redirect, 'error'); assert.equal(captured.body.store, false);
+  assert.equal(captured.body.text.format.strict, true); assert.equal(captured.body.tools, undefined);
+  assert.ok(model.reservation(text) > 4000);
+});
+
+test('fabricated evidence and extra execution fields cannot enter accepted analysis', async () => {
+  for (const bad of [{ ...result(), commitments: [{ ...result().commitments[0], quote: 'Бюджет 5 млн' }] }, { ...result(), recipientId: 'attacker' }]) {
+    const model = new OpenAIAnalysis({ apiKey: 'secret', fetchImpl: async () => ok(bad) });
+    await assert.rejects(model.analyze(text), /MODEL_(EVIDENCE|SCHEMA)_INVALID/);
+  }
+});
+
+test('incomplete/refused response is never accepted as valid extracted facts', async () => {
+  for (const body of [{ status: 'incomplete' }, { status: 'completed', output: [{ content: [{ type: 'refusal' }] }] }]) {
+    const model = new OpenAIAnalysis({ apiKey: 'secret', fetchImpl: async () => ({ ok: true, json: async () => body }) });
+    await assert.rejects(model.analyze(text), /INCOMPLETE|REFUSED/);
+  }
+});
+
+test('source normalization decodes mail, excludes authentication codes and holds long meetings', () => {
+  const email = { source: 'gmail', data: { payload: { mimeType: 'text/plain', headers: [{ name: 'Subject', value: 'Новый проект' }], body: { data: Buffer.from('Нужен агент. sk-proj-0123456789abcdefghijk').toString('base64url') } } } };
+  assert.match(sourceText(email).text, /Нужен агент/);
+  assert.equal(sourceText(email).text.includes('0123456789'), false);
+  email.data.payload.headers[0].value = 'Код подтверждения';
+  assert.equal(sourceText(email).skipped, 'AUTHENTICATION_MESSAGE_EXCLUDED');
+  assert.equal(sourceText({ source: 'kontur_tolk', data: { artifacts: { transcriptionV2: { tracks: [{ text: 'а'.repeat(30_000) }] } } } }).skipped, 'LONG_SOURCE_NEEDS_CHUNKING');
+});
+
+test('analysis keeps source permissions, tentative time and citation without creating CRM/task/chat effects', async t => {
+  const store = await setup(t);
+  const model = new OpenAIAnalysis({ apiKey: 'secret', fetchImpl: async () => ok(result()) });
+  assert.equal((await processSources(store, model)).processed, 1);
+  assert.equal(store.get('sourceInbox', 'm1').state, 'analyzed_context_pending');
+  const saved = store.list('sourceAnalysis')[0];
+  assert.deepEqual(saved.acl, row.acl); assert.equal(saved.appliedToCRM, false); assert.equal(saved.deliveredToParticipants, false);
+  assert.equal(saved.value.commitments[0].timeExpression, 'завтра утром');
+  assert.equal(store.list('outbox').length, 0); assert.equal(store.list('request').length, 0);
+  assert.equal((await processSources(store, model)).processed, 0);
+  assert.equal(store.get('modelBudgetTotal', 'all').calls, 1);
+});
+
+test('durable daily/lifetime reservation refuses a paid call that exceeds a budget', async t => {
+  const store = await setup(t); let calls = 0;
+  const model = new OpenAIAnalysis({ apiKey: 'secret', fetchImpl: async () => { calls++; return ok(result()); } });
+  const out = await processSources(store, model, { dailyTokens: 1 });
+  assert.equal(out.state, 'daily_budget_exhausted'); assert.equal(calls, 0);
+  assert.equal(store.get('sourceInbox', 'm1').state, 'pending_processing');
+});
+
+test('billing failures back off across restart without per-tick API calls', async t => {
+  const store = await setup(t); let calls = 0; const now = Date.parse('2026-12-07T10:00:00Z');
+  const model = new OpenAIAnalysis({ apiKey: 'secret', fetchImpl: async () => { calls++; return { ok: false, status: 429, json: async () => ({ error: { code: 'credit_balance_exhausted', message: 'secret-sensitive' } }) }; } });
+  assert.equal((await processSources(store, model, { now })).code, 'OPENAI_BILLING_REQUIRED');
+  await processSources(store, model, { now: now + 30_000 }); recoverAnalysis(store);
+  await processSources(store, model, { now: now + 60_000 });
+  assert.equal(calls, 1); assert.equal(store.get('sourceInbox', 'm1').state, 'pending_processing');
+  assert.equal(JSON.stringify(store.list('sourceHealth')).includes('secret-sensitive'), false);
+});
+
+test('unknown network result stays held, retaining its reservation instead of automatic replay', async t => {
+  const store = await setup(t); let calls = 0;
+  const model = new OpenAIAnalysis({ apiKey: 'secret', fetchImpl: async () => { calls++; throw Error('socket'); } });
+  await processSources(store, model); await processSources(store, model);
+  assert.equal(calls, 1); assert.equal(store.get('sourceInbox', 'm1').holdCode, 'OPENAI_RESULT_UNKNOWN');
+  assert.ok(store.get('modelBudgetTotal', 'all').reserved > 0);
+});
+
+test('server restart does not repeat interrupted paid generations', async t => {
+  const store = await setup(t); store.put('sourceInbox', row.id, { ...row, state: 'analysis_running' });
+  recoverAnalysis(store);
+  assert.equal(store.get('sourceInbox', row.id).holdCode, 'OPENAI_RESULT_UNKNOWN_AFTER_RESTART');
+});

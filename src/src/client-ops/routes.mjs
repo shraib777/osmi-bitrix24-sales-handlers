@@ -6,6 +6,7 @@ import { OpsBitrixAPI } from './bitrix.mjs';
 import { pollBot } from './bot.mjs';
 import { TokenVault, GoogleOAuth, GoogleReadAPI, collectGoogleMail, probeGoogleServices } from './google.mjs';
 import { TolkReadAPI, collectTolk, collectDocumentChannel } from './sources.mjs';
+import { OpenAIAnalysis, processSources, recoverAnalysis } from './analysis.mjs';
 
 function equal(a, b) { const x = Buffer.from(a || ''), y = Buffer.from(b || ''); return x.length === y.length && timingSafeEqual(x, y); }
 
@@ -32,6 +33,8 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
       googleRead = new GoogleReadAPI(googleOAuth);
     }
     const tolkRead = env.CLIENT_OPS_TOLK_TOKEN ? new TolkReadAPI({ baseUrl: env.CLIENT_OPS_TOLK_BASE_URL, token: env.CLIENT_OPS_TOLK_TOKEN }) : null;
+    const analysis = env.CLIENT_OPS_OPENAI_API_KEY ? new OpenAIAnalysis({ apiKey: env.CLIENT_OPS_OPENAI_API_KEY, model: env.CLIENT_OPS_OPENAI_MODEL || 'gpt-6-luna' }) : null;
+    recoverAnalysis(store);
     recoverInterrupted(engine);
     const authorize = (req, res, next) => {
       if (!equal(req.headers.authorization, `Bearer ${env.CLIENT_OPS_INGRESS_TOKEN}`)) return res.status(403).json({ ok: false, code: 'FORBIDDEN' });
@@ -39,7 +42,7 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
     };
     app.get('/client-ops/health', (_req, res) => res.json({ ok: true, mode: env.CLIENT_OPS_MODE, liveConnected: Boolean(live && api) }));
     app.get('/client-ops/v1/status', authorize, (_req, res) => {
-      res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.list('sourceInbox').reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, rpaUsed: false });
+      res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.list('sourceInbox').reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, analysis: { connected: Boolean(analysis), records: store.list('sourceAnalysis').length, budget: store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 }, externalActionsEnabled: false }, rpaUsed: false });
     });
     app.post('/client-ops/v1/google/probe', authorize, async (req, res) => {
       try {
@@ -106,6 +109,7 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
           try { store.put('sourceHealth', source, { source, ...await collect(), checkedAt: new Date().toISOString() }); }
           catch { store.put('sourceHealth', source, { source, state: 'error', checkedAt: new Date().toISOString(), code: 'CHECK_SOURCE_ACCESS_OR_CURSOR' }); }
         }
+        if (live && analysis && env.CLIENT_OPS_ANALYSIS_ENABLED === 'true') await processSources(store, analysis, { dailyTokens: Number(env.CLIENT_OPS_ANALYSIS_DAILY_TOKENS || 100_000), lifetimeTokens: Number(env.CLIENT_OPS_ANALYSIS_LIFETIME_TOKENS || 500_000) });
       })().catch(() => { console.error(JSON.stringify({ event: 'client_ops.cycle_failed', code: 'CHECK_ACCESS_OR_PENDING_ACTIONS' })); }).finally(() => { running = null; });
       await running;
     };

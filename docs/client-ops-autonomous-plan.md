@@ -10,7 +10,7 @@ RPA59 was created empty during initial setup but is unnecessary for response/pro
 
 ## Direct Google connection
 
-Internal Google Auth application `OSMI — продажи и проекты` in corporate project `serene-broker-487418-a0`. Web OAuth client created and its secret retained outside Git; no Google account grant/refresh token has been obtained for the server yet. Exact callback `https://osmi-bitrix24-sales-handlers.onrender.com/client-ops/oauth/google/callback`.
+Internal Google Auth application `OSMI — продажи и проекты` in corporate project `serene-broker-487418-a0`. Web OAuth client created; the first corporate identity is connected directly to the server and its refresh token is encrypted on the persistent disk. Gmail, Calendar and Drive reads have been verified independently. Exact callback `https://osmi-bitrix24-sales-handlers.onrender.com/client-ops/oauth/google/callback`.
 
 Individual authorised corporate identities connect separately. No domain-wide delegation, no copying Codex OAuth credentials. Minimum planned grants: OpenID/email, Gmail read and send, Calendar events and availability, Drive readonly. No Gmail deletion/archive, Drive write or Calendar deletion is used by the collectors. Sending from `info@osmi-it.ru` requires the separately confirmed connected sender identity/alias. Reading one mailbox or Drive does not establish access to everybody's.
 
@@ -28,3 +28,13 @@ Bot owner command issues a short-lived single-use OAuth state with PKCE. The cal
 ## Release gates
 
 Bots, accounts and source subscriptions report `not_configured`, `connected_read_only`, `pending_processing`, `active` or `error` separately. Having a credential or collecting raw records does not count as a functioning agent. Pending model/context/material/PM dependencies hold only the dependent action. No inferred catalogue, prices or source coverage.
+
+## Dedicated inference connection (2026-12-07)
+
+OpenAI API project `OSMI — продажи и проекты` has a distinct restricted Responses key, monthly key limit $10, retained only in protected local/Render configuration. A synthetic source test succeeded with structured outputs; no customer data was used in that probe. The user authorised a $10 total charge including tax; $8.33 API credit was bought, $1.67 tax. Existing account auto-reload settings were not changed.
+
+The evidence processor uses Responses API, `store:false`, a fixed OpenAI origin, no redirects and no tools. Strict schema plus local validation rejects fabricated evidence quotations and execution fields. It preserves source ACLs and original deadline expressions. API errors expose only allowlisted codes. Authentication emails are excluded; long sources are held for chunking rather than silently truncated. Mail attachments/original signatures have not been reviewed, and coverage is recorded explicitly.
+
+Paid calls have durable conservative token reservations, daily and lifetime caps. Defaults:100,000 tokens/day and500,000 lifetime; unknown results remain held for reconciliation, including interrupted requests after restart. Billing/access errors back off durably for an hour. Model source analyses are stored as `analyzed_context_pending`: this is not CRM mutation, participant delivery, task creation or client sending. These later business processors remain separate implementation work.
+
+Activation verification: dedicated working bot responds, Google account tokens and source queue survive deployments, document publications and Tolk artifacts collect read-only. Calendar probe returned45 events and Drive probe one accessible file (contents excluded from diagnostics). Existing RPA processes remain untouched; new RPA59 has no runtime role. Phone line remains unconnected; only synthetic ElevenLabs preview tests are allowed before telephony acceptance.
