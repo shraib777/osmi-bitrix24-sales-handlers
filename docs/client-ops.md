@@ -61,7 +61,7 @@ Before a client-channel executor is enabled it must re-read the actual conversat
 
 Live provisioning verified 2026-12-07: dedicated working bot `653` sent one technical status message to Mikhail (`1`); message `3106909` was verified by reading the same private dialogue. No client, colleague or project task was used for this smoke test. New RPA `59` was created empty, but the user questioned the need for it: timers and approvals do not require RPA. It is not a runtime dependency or a write target. Definitions and stage snapshots of all 15 pre-existing processes are unchanged. Existing RPA remains read-only; the defensive API guard remains. No RPA adapter is being connected.
 
-No live source subscription, production deployment, real PM reminder, task creation or client send has been performed by this branch. Activating the module still requires confirmed persistent storage/runtime/working calendars and source adapters. Full local suite: 231 tests passed, including 36 client-operations tests.
+No live source subscription, production deployment, real PM reminder, task creation or client send has been performed by this branch. Activating the module still requires confirmed persistent storage/runtime/working calendars and source adapters. Full local suite: 232 tests passed, including 37 client-operations tests.
 
 ## Official references checked 2026-12-07
 
@@ -81,3 +81,11 @@ Live read-only source probes passed: 50 document-channel messages and 2 recent T
 The user initially declined adding a paid persistent disk, then explicitly authorised it ("давай в рендере купим"). A 1 GB disk at `/var/data`, $0.25/month, was created on the existing Render service; its first deploy is being verified. The checked Render workspace has no Postgres instance. Do not silently use ephemeral SQLite, an unrelated demo database, a personal Telegram session or a Codex scheduled run as substitutes for the autonomous production system.
 
 `GET /client-ops/v1/status` uses the ingress Bearer token and reports an installation identity, fresh process identity, queue counts and source health, without credential values. A stable installation ID across a fresh process is used for the restart persistence check.
+
+## Live activation evidence (2026-12-07)
+
+PR21 was merged as `770f9eb79cc4d9e056d7a513d9602b390ee182bb` and deployed on the existing Render service. Dedicated client-ops variables were added without replacing legacy variables. Node24.14.1 is confirmed by build logs. Both `/health` and `/client-ops/health` returned200, mode live. A private `/status` command round-trip was verified by a real bot reply.
+
+A controlled redeploy retained installation identity and all100 queued source records while the process identity changed. The disk is `dsk-dcbe5bec6qcc73e020b0`, 1GB at `/var/data`. Google account `shraibman@myosminozhka.ru` separately authorised the server; direct Gmail collection fetched53 messages. Server refresh tokens stay encrypted in the persistent database. Google Calendar/Drive API services are enabled; the private probe route verifies their actual data access independently without exposing bodies or tokens.
+
+Separate meeting bot655 is provisioned, without summary delivery. ElevenLabs agent `agent_9801m98p6wneffya89x5wq90g8c9` is configured private with Russian language and Sonya voice. No production phone routing is connected; the user explicitly requires isolated tests first. The saved Zadarma credential did not pass authentication and needs reconciliation. Telegram/MAX client bots, Confluence server access, inference/processing, business CRM updates, automatic client mail, tenders, upsells and reactivation are still pending implementation/connection. Raw intake is not represented as completion of these functions.

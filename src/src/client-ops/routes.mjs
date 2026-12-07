@@ -4,7 +4,7 @@ import { openStore } from './store.mjs';
 import { OperationsEngine, drainOutbox, recoverInterrupted } from './engine.mjs';
 import { OpsBitrixAPI } from './bitrix.mjs';
 import { pollBot } from './bot.mjs';
-import { TokenVault, GoogleOAuth, GoogleReadAPI, collectGoogleMail } from './google.mjs';
+import { TokenVault, GoogleOAuth, GoogleReadAPI, collectGoogleMail, probeGoogleServices } from './google.mjs';
 import { TolkReadAPI, collectTolk, collectDocumentChannel } from './sources.mjs';
 
 function equal(a, b) { const x = Buffer.from(a || ''), y = Buffer.from(b || ''); return x.length === y.length && timingSafeEqual(x, y); }
@@ -40,6 +40,15 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
     app.get('/client-ops/health', (_req, res) => res.json({ ok: true, mode: env.CLIENT_OPS_MODE, liveConnected: Boolean(live && api) }));
     app.get('/client-ops/v1/status', authorize, (_req, res) => {
       res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.list('sourceInbox').reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, rpaUsed: false });
+    });
+    app.post('/client-ops/v1/google/probe', authorize, async (req, res) => {
+      try {
+        const account = String(req.body?.account || '').trim().toLowerCase();
+        if (!googleRead || !store.get('googleAccount', account)) throw new Error('GOOGLE_ACCOUNT_NOT_CONNECTED');
+        const result = await probeGoogleServices(googleRead, account);
+        for (const [source, health] of Object.entries(result)) store.put('sourceHealth', `${source}:${account}`, { source: `${source}:${account}`, ...health, checkedAt: new Date().toISOString() });
+        res.json({ ok: true, result });
+      } catch (error) { res.status(400).json({ ok: false, code: /^[A-Z_]+$/.test(error.message) ? error.message : 'GOOGLE_PROBE_FAILED' }); }
     });
     app.get('/client-ops/oauth/google/callback', async (req, res) => {
       res.set({ 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'none'; frame-ancestors 'none'" });
