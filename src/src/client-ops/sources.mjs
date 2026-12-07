@@ -31,7 +31,7 @@ export async function collectTolk(store, api, { now = Date.now() } = {}) {
   for (const recording of page.entities) {
     if (!recording.key) throw fail('TOLK_RECORDING_KEY_REQUIRED');
     const id = 'tolk:' + recording.key;
-    const prior = store.get('sourceInbox', id);
+    const prior = store.sourceMetadata(id);
     const metadataVersion = digest(recording);
     if (prior?.metadataVersion === metadataVersion && prior.state !== 'pending_artifacts') continue;
     const artifacts = await api.artifacts(recording.key);
@@ -41,9 +41,12 @@ export async function collectTolk(store, api, { now = Date.now() } = {}) {
     store.put('sourceInbox', id, { id, source: 'kontur_tolk', sourceId: recording.key, sourceVersion: digest({ recording, artifacts }), metadataVersion, observedAt: new Date(now).toISOString(), data: { recording, artifacts }, acl: { actualParticipants: participants, unresolvedAttendees: participants.filter(p => !p.email).length, requiresB24IdentityMapping: true }, state: ready ? 'pending_processing' : 'pending_artifacts' });
   }
   // Pending artifacts can fall out of the newest page; revisit them independently.
-  for (const pending of store.list('sourceInbox').filter(x => x.source === 'kontur_tolk' && x.state === 'pending_artifacts' && !page.entities.some(r => r.key === x.sourceId)).slice(0, 10)) {
+  for (const pending of store.sourceMetadata().filter(x => x.source === 'kontur_tolk' && x.state === 'pending_artifacts' && !page.entities.some(r => r.key === x.sourceId)).slice(0, 10)) {
     const artifacts = await api.artifacts(pending.sourceId);
-    if (Array.isArray(artifacts?.transcriptionV2?.tracks) && artifacts.transcriptionV2.tracks.length) store.put('sourceInbox', pending.id, { ...pending, data: { ...pending.data, artifacts }, sourceVersion: digest({ recording: pending.data.recording, artifacts }), state: 'pending_processing', observedAt: new Date(now).toISOString() });
+    if (Array.isArray(artifacts?.transcriptionV2?.tracks) && artifacts.transcriptionV2.tracks.length) {
+      const saved = store.get('sourceInbox', pending.id);
+      store.put('sourceInbox', pending.id, { ...saved, data: { ...saved.data, artifacts }, sourceVersion: digest({ recording: saved.data.recording, artifacts }), state: 'pending_processing', observedAt: new Date(now).toISOString() });
+    }
   }
   if (page.nextPageToken && page.nextPageToken === cursor.pageToken) throw fail('TOLK_PAGINATION_STALLED');
   store.put('sourceCursor', 'tolk', { pageToken: page.nextPageToken || null, checkedAt: new Date(now).toISOString(), coverage: page.nextPageToken ? 'scan_in_progress' : 'list_scan_complete' });
@@ -61,7 +64,7 @@ export async function collectDocumentChannel(store, api, { dialogId = 'chat49101
       if (!Number.isSafeInteger(Number(message.id)) || Number(message.id) <= 0) throw fail('B24_MESSAGE_ID_UNCONFIRMED');
       const version = digest({ author: message.author_id, date: message.date, text: message.text, params: message.params });
       const id = `${key}:${message.id}:${version}`;
-      if (!store.get('sourceInbox', id)) {
+      if (!store.sourceMetadata(id)) {
         store.put('sourceInbox', id, { id, source: 'bitrix_documents', sourceId: String(message.id), sourceVersion: version, observedAt: new Date(now).toISOString(), sourceRef: `b24:${dialogId}:${message.id}`, data: { message, files: result.files || [] }, acl: { sourceDialog: dialogId, preserveSourcePermissions: true }, state: 'pending_processing' }); count++;
       }
       highest = Math.max(highest, Number(message.id));

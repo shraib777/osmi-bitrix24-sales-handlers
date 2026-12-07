@@ -106,7 +106,7 @@ export class OpenAIAnalysis {
 }
 
 function sourceBatch(store, limit) {
-  const pending = store.list('sourceInbox').filter(x => x.state === 'pending_processing').sort((a, b) => String(b.observedAt).localeCompare(String(a.observedAt)));
+  const pending = store.sourceMetadata().filter(x => x.state === 'pending_processing').sort((a, b) => String(b.observedAt).localeCompare(String(a.observedAt)));
   const groups = new Map();
   for (const row of pending) { if (!groups.has(row.source)) groups.set(row.source, []); groups.get(row.source).push(row); }
   const names = [...groups.keys()].sort(), result = [];
@@ -127,8 +127,10 @@ export async function processSources(store, model, { now = Date.now(), limit = 2
   const ledger = store.get('modelBudget', day) || { id: day, reserved: 0, calls: 0 };
   const lifetime = store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 };
   let processed = 0;
-  for (const row of sourceBatch(store, limit)) {
-    store.put('modelScheduler', 'cursor', { lastSource: row.source });
+  for (const meta of sourceBatch(store, limit)) {
+    store.put('modelScheduler', 'cursor', { lastSource: meta.source });
+    if (meta.serializedBytes > 2_000_000) { store.patchSource(meta.id, { state: 'analysis_held', holdCode: 'LARGE_SOURCE_NEEDS_STREAMING' }); continue; }
+    const row = store.get('sourceInbox', meta.id);
     const key = digest([VERSION, row.id, row.sourceVersion, model.model]);
     if (store.get('sourceAnalysis', key)) { store.put('sourceInbox', row.id, { ...row, state: 'analyzed_context_pending', analysisId: key }); continue; }
     const extracted = sourceText(row);
@@ -171,5 +173,5 @@ export async function processSources(store, model, { now = Date.now(), limit = 2
 }
 
 export function recoverAnalysis(store) {
-  for (const row of store.list('sourceInbox').filter(x => x.state === 'analysis_running')) store.put('sourceInbox', row.id, { ...row, state: 'analysis_held', holdCode: 'OPENAI_RESULT_UNKNOWN_AFTER_RESTART' });
+  for (const row of store.sourceMetadata().filter(x => x.state === 'analysis_running')) store.patchSource(row.id, { state: 'analysis_held', holdCode: 'OPENAI_RESULT_UNKNOWN_AFTER_RESTART' });
 }

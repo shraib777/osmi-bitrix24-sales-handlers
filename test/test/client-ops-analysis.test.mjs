@@ -118,3 +118,28 @@ test('historical meeting backlog cannot starve the mailbox or document source', 
   assert.equal(store.list('sourceAnalysis').length, 3);
   assert.equal(store.get('modelScheduler', 'cursor').lastSource, 'kontur_tolk');
 });
+
+test('large persisted backlog recovers within a 64MB JS heap without loading source bodies', async t => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { spawnSync } = await import('node:child_process');
+  const dir = await mkdtemp(join(tmpdir(), 'osmi-queue-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'state.sqlite'), store = await openStore(path);
+  const payload = 'x'.repeat(1_000_000);
+  for (let i = 0; i < 100; i++) store.put('sourceInbox', String(i), { ...row, id: String(i), state: i === 0 ? 'analysis_running' : 'pending_processing', data: { message: { text: payload } } });
+  store.close();
+  const moduleUrl = new URL('../../src/src/client-ops/', import.meta.url).href;
+  const child = spawnSync(process.execPath, ['--max-old-space-size=64', '--input-type=module', '-e', `
+    import {openStore} from ${JSON.stringify(moduleUrl + 'store.mjs')};
+    import {recoverAnalysis,processSources,OpenAIAnalysis} from ${JSON.stringify(moduleUrl + 'analysis.mjs')};
+    const store=await openStore(process.argv[1]);
+    recoverAnalysis(store);
+    if(store.sourceMetadata().length!==100) throw Error('QUEUE_LOST');
+    if(store.sourceMetadata('0').state!=='analysis_held') throw Error('RECOVERY_FAILED');
+    if(store.get('sourceInbox','0').data.message.text.length!==1000000) throw Error('BODY_CHANGED');
+    await processSources(store,new OpenAIAnalysis({apiKey:'synthetic',fetchImpl:()=>{throw Error('MODEL_MUST_NOT_BE_CALLED');}}));
+    store.close(); console.log('bounded-memory-ok');
+  `, path], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(child.status, 0, child.stderr); assert.match(child.stdout, /bounded-memory-ok/);
+});

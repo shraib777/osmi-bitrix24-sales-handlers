@@ -42,7 +42,7 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
     };
     app.get('/client-ops/health', (_req, res) => res.json({ ok: true, mode: env.CLIENT_OPS_MODE, liveConnected: Boolean(live && api) }));
     app.get('/client-ops/v1/status', authorize, (_req, res) => {
-      res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.list('sourceInbox').reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, analysis: { connected: Boolean(analysis), records: store.list('sourceAnalysis').length, budget: store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 }, externalActionsEnabled: false }, rpaUsed: false });
+      res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.sourceMetadata().reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, analysis: { connected: Boolean(analysis), records: store.list('sourceAnalysis').length, budget: store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 }, externalActionsEnabled: false }, rpaUsed: false });
     });
     app.post('/client-ops/v1/google/probe', authorize, async (req, res) => {
       try {
@@ -54,7 +54,7 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
       } catch (error) { res.status(400).json({ ok: false, code: /^[A-Z_]+$/.test(error.message) ? error.message : 'GOOGLE_PROBE_FAILED' }); }
     });
     app.get('/client-ops/v1/analysis/diagnostics', authorize, (_req, res) => {
-      res.set('cache-control', 'no-store').json({ ok: true, accepted: store.list('sourceAnalysis').length, rejected: store.list('rejectedAnalysis').map(row => ({ id: row.id, code: row.code, diagnostics: row.diagnostics })), held: store.list('sourceInbox').filter(row => row.state === 'analysis_held').reduce((counts, row) => { counts[row.holdCode] = (counts[row.holdCode] || 0) + 1; return counts; }, {}) });
+      res.set('cache-control', 'no-store').json({ ok: true, accepted: store.list('sourceAnalysis').length, rejected: store.list('rejectedAnalysis').map(row => ({ id: row.id, code: row.code, diagnostics: row.diagnostics })), held: store.sourceMetadata().filter(row => row.state === 'analysis_held').reduce((counts, row) => { counts[row.holdCode] = (counts[row.holdCode] || 0) + 1; return counts; }, {}) });
     });
     app.get('/client-ops/oauth/google/callback', async (req, res) => {
       res.set({ 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'none'; frame-ancestors 'none'" });
