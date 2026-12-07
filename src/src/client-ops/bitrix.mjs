@@ -1,14 +1,17 @@
+import { assertRpaWriteAllowed } from './rpa-policy.mjs';
+
 const fail = code => Object.assign(new Error(code), { code, knownFailure: true });
 const positiveId = value => { if (!/^[1-9]\d*$/.test(String(value))) throw fail('BITRIX_ID_REQUIRED'); return Number(value); };
 
 export class OpsBitrixAPI {
-  constructor({ webhookUrl, botId, botToken, fetchImpl = fetch }) {
+  constructor({ webhookUrl, botId, botToken, fetchImpl = fetch, newRpaTypeIds = [] }) {
     const url = new URL(webhookUrl);
     if (url.protocol !== 'https:' || !/^\/rest\/\d+\/[^/]+\/$/.test(url.pathname)) throw fail('INVALID_BITRIX_CONFIGURATION');
-    this.base = url.href; this.botId = positiveId(botId); this.botToken = botToken; this.fetch = fetchImpl;
+    this.base = url.href; this.botId = positiveId(botId); this.botToken = botToken; this.fetch = fetchImpl; this.newRpaTypeIds = newRpaTypeIds;
     if (!botToken) throw fail('BOT_TOKEN_REQUIRED');
   }
   async call(method, params) {
+    assertRpaWriteAllowed(method, params, this.newRpaTypeIds);
     // Never auto-retry a POST: an interrupted response may follow a completed remote write.
     const response = await this.fetch(`${this.base}${method}.json`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params), signal: AbortSignal.timeout(15_000) });
     const result = await response.json();

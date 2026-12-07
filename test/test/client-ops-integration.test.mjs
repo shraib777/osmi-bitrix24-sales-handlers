@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { mountClientOpsSafely } from '../../src/src/client-ops/routes.mjs';
 import { processBotEvent, pollBot } from '../../src/src/client-ops/bot.mjs';
 import { OpsBitrixAPI } from '../../src/src/client-ops/bitrix.mjs';
+import { assertRpaWriteAllowed } from '../../src/src/client-ops/rpa-policy.mjs';
 
 const token = 'x'.repeat(40);
 async function setup(t, overrides = {}) {
@@ -70,4 +71,21 @@ test('remote task write is not retried if the response times out', async () => {
   const api = new OpsBitrixAPI({ webhookUrl: 'https://test.bitrix24.ru/rest/1/not-a-real-key/', botId: 100, botToken: 'test-token', fetchImpl: async () => { calls++; throw new Error('timeout'); } });
   await assert.rejects(() => api.transport({ kind: 'task.create', projectId: '10', params: { title: 'Send', description: 'Material', doneWhen: 'Sent', responsibleId: '2' } }));
   assert.equal(calls, 1);
+});
+
+test('existing RPA processes cannot be mutated, including fields, stages and cards', () => {
+  for (const [method, params] of [
+    ['rpa.type.update', { id: 57 }], ['rpa.stage.add', { fields: { typeId: 57 } }],
+    ['rpa.item.update', { typeId: 57, id: 1 }], ['rpa.fields.setSettings', { typeId: 57 }],
+    ['rpa.stage.update', { id: 123, fields: { typeId: 999 } }], ['rpa.type.add', { fields: {} }]
+  ]) assert.throws(() => assertRpaWriteAllowed(method, params, ['999']), /EXISTING_RPA_WRITE_FORBIDDEN/);
+  assert.doesNotThrow(() => assertRpaWriteAllowed('rpa.item.add', { typeId: 999 }, ['999']));
+  assert.doesNotThrow(() => assertRpaWriteAllowed('rpa.type.get', { id: 57 }));
+});
+
+test('RPA protection rejects forbidden write before any network call', async () => {
+  let calls = 0;
+  const api = new OpsBitrixAPI({ webhookUrl: 'https://test.bitrix24.ru/rest/1/not-a-real-key/', botId: 100, botToken: 'test-token', fetchImpl: async () => { calls++; } });
+  await assert.rejects(() => api.call('rpa.item.update', { typeId: 57, id: 1 }), /EXISTING_RPA_WRITE_FORBIDDEN/);
+  assert.equal(calls, 0);
 });

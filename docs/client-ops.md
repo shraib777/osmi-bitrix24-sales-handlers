@@ -2,6 +2,8 @@
 
 Branch `feat/client-operations-core` adds the shared control/approval module to the existing service. It does not duplicate or replace scoring, estimate calculation, legal processing or billing.
 
+Mandatory user constraint added 2026-12-07: provision new dedicated RPA processes only. Existing RPA process definitions, stages, robots, fields, items and settings are read-only to this implementation. The API client blocks RPA writes unless the target type ID comes from the explicit new-process provisioning registry. Creation itself is a separate provisioning step; stage updates by stage ID are blocked until their ownership can be resolved safely. No existing legal RPA is a write target.
+
 ## Implemented
 
 - Durable SQLite event receipts, entity links for requests, explicit PM mappings, versioned action proposals, approvals, audit trail and transactional outbox.
@@ -36,6 +38,8 @@ Node.js >=22.16 is required **when this module is enabled** (`node:sqlite`). The
 
 The current existing default B24 key was checked read-only on 2026-12-07: its user is Mikhail (`ID=1`); `imbot.v2.Bot.register`, `tasks.task.add`, and `sonet_group.get` exist but are unavailable. An approved credential with bot/task/workgroup permissions is required. Do not copy a colleague's broadly privileged key or alter an unrelated integration.
 
+After explicit approval, dedicated integration `277` was created for Mikhail with `im`, `imbot`, `user_basic`, `sonet_group`, `crm`, `task`, and `disk`. Bot and project method discovery passes. Legacy `tasks.task.getFields` returns 70 fields and `tasks.task.list` reads successfully. `method.get` still reports homonymous task methods unavailable because the catalog also includes REST 3.0 methods (`tasks` scope); setup validates the actual legacy read API and `task` scope instead of requesting unrelated broader permissions. No task write was used as an access probe.
+
 `scripts/setup-client-ops-bot.mjs` defaults to dry-run. It checks user identity and method availability before any creation with `--apply`. Repeated bot registration uses a stable code; the bot token must be securely retained, not regenerated on every attempt. Do not print or commit it.
 
 The official API uses `imbot.v2.Chat.Message.send`, not the legacy bot send method. Fetch cursor advancement is persisted only after durable processing. B24 retains this queue for 24 hours, so prolonged outages require a visible coverage warning and source backfill before claiming completeness.
@@ -55,7 +59,9 @@ Before a client-channel executor is enabled it must re-read the actual conversat
 
 `node --test test/test/client-ops*.test.mjs` exercises timing across weekends/holidays, repeated messages, postponement, wrong approvers, changed PM/draft, task idempotency, ambiguous outcomes, recovery, HTTP authentication, private bot identity, cursor replay and isolated module failure. Run `node --test` for all legacy tests too.
 
-No live source subscription, production deployment, real PM ping, task creation or client send has been performed by this branch. Activating the module requires confirmed storage/runtime/working calendars and a scoped B24 credential. Then perform one controlled private-bot test before connecting client streams.
+Live provisioning verified 2026-12-07: dedicated working bot `653` sent one technical status message to Mikhail (`1`); message `3106909` was verified by reading the same private dialogue. No client, colleague or project task was used for this smoke test. New dedicated RPA `59` ("OSMI — контроль обращений и обещаний") has five new stages; definitions and stage snapshots of all 15 pre-existing processes are unchanged. Existing RPA remains read-only. This is an empty control process, not a connected source subscription. The dedicated bot credential intentionally has no RPA scope; any future runtime RPA adapter needs separately verified access and must use the new-ID registry.
+
+No live source subscription, production deployment, real PM reminder, task creation or client send has been performed by this branch. Activating the module still requires confirmed persistent storage/runtime/working calendars and source adapters. Full local suite: 217 tests passed, including 22 client-operations tests.
 
 ## Official references checked 2026-12-07
 

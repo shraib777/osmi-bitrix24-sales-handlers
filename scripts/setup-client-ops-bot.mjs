@@ -21,7 +21,23 @@ try {
   const user = await call('user.current');
   if (String(user.ID) !== process.env.CLIENT_OPS_OWNER_ID) throw new Error('WRONG_BITRIX_IDENTITY');
   const unavailable = [];
-  for (const name of plan.methodsRequired) { const result = await call('method.get', { name }); if (!result.isAvailable) unavailable.push(name); }
+  const scopes = await call('scope');
+  let legacyTasksVerified = false;
+  for (const name of plan.methodsRequired) {
+    const result = await call('method.get', { name });
+    if (result.isAvailable) continue;
+    // The catalog can resolve the homonymous REST 3.0 task method while this
+    // adapter uses the legacy /rest/... API with the documented `task` scope.
+    if (['tasks.task.add', 'tasks.task.get'].includes(name) && scopes.includes('task')) {
+      if (!legacyTasksVerified) {
+        const fields = await call('tasks.task.getFields');
+        if (!fields?.fields?.TITLE && !fields?.fields?.title) throw new Error('TASK_FIELDS_UNCONFIRMED');
+        legacyTasksVerified = true;
+      }
+      continue;
+    }
+    unavailable.push(name);
+  }
   if (unavailable.length) { console.error(JSON.stringify({ code: 'MISSING_METHOD_ACCESS', unavailable })); process.exit(1); }
   const registered = await call('imbot.v2.Bot.register', { fields: { ...plan.bot, botToken: process.env.CLIENT_OPS_BOT_TOKEN } });
   const botId = registered?.bot?.id || registered?.id;
