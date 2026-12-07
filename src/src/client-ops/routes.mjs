@@ -53,6 +53,9 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
         res.json({ ok: true, result });
       } catch (error) { res.status(400).json({ ok: false, code: /^[A-Z_]+$/.test(error.message) ? error.message : 'GOOGLE_PROBE_FAILED' }); }
     });
+    app.get('/client-ops/v1/analysis/diagnostics', authorize, (_req, res) => {
+      res.set('cache-control', 'no-store').json({ ok: true, accepted: store.list('sourceAnalysis').length, rejected: store.list('rejectedAnalysis').map(row => ({ id: row.id, code: row.code, diagnostics: row.diagnostics })), held: store.list('sourceInbox').filter(row => row.state === 'analysis_held').reduce((counts, row) => { counts[row.holdCode] = (counts[row.holdCode] || 0) + 1; return counts; }, {}) });
+    });
     app.get('/client-ops/oauth/google/callback', async (req, res) => {
       res.set({ 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'none'; frame-ancestors 'none'" });
       try {
