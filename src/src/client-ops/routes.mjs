@@ -1,0 +1,111 @@
+import { timingSafeEqual, randomUUID } from 'node:crypto';
+import { WorkingCalendar } from './calendar.mjs';
+import { openStore } from './store.mjs';
+import { OperationsEngine, drainOutbox, recoverInterrupted } from './engine.mjs';
+import { OpsBitrixAPI } from './bitrix.mjs';
+import { pollBot } from './bot.mjs';
+import { TokenVault, GoogleOAuth, GoogleReadAPI, collectGoogleMail } from './google.mjs';
+import { TolkReadAPI, collectTolk, collectDocumentChannel } from './sources.mjs';
+
+function equal(a, b) { const x = Buffer.from(a || ''), y = Buffer.from(b || ''); return x.length === y.length && timingSafeEqual(x, y); }
+
+export async function mountClientOpsSafely(app, { env = process.env, api: injectedApi, now } = {}) {
+  if (env.CLIENT_OPS_ENABLED !== 'true') return { stop: async () => {} };
+  let store;
+  try {
+    if (env.CLIENT_OPS_INGRESS_TOKEN?.length < 32 || !env.CLIENT_OPS_INGRESS_TOKEN) throw new Error('INGRESS_TOKEN_REQUIRED');
+    if (!env.CLIENT_OPS_DB_PATH || !env.CLIENT_OPS_OWNER_ID || !env.CLIENT_OPS_CALENDAR_JSON) throw new Error('CLIENT_OPS_CONFIGURATION_REQUIRED');
+    if (env.CLIENT_OPS_MODE === 'live' && env.CLIENT_OPS_PERSISTENCE_CONFIRMED !== 'true') throw new Error('PERSISTENT_VOLUME_REQUIRED');
+    if (!['observe', 'live'].includes(env.CLIENT_OPS_MODE)) throw new Error('CLIENT_OPS_MODE_REQUIRED');
+    const calendar = new WorkingCalendar(JSON.parse(env.CLIENT_OPS_CALENDAR_JSON));
+    store = await openStore(env.CLIENT_OPS_DB_PATH);
+    const installation = store.get('installation', 'identity') || { id: randomUUID(), createdAt: new Date().toISOString() };
+    store.put('installation', 'identity', installation);
+    const processId = randomUUID();
+    const engine = new OperationsEngine(store, { ownerId: env.CLIENT_OPS_OWNER_ID, calendar, now });
+    const live = env.CLIENT_OPS_MODE === 'live';
+    const api = injectedApi || (live ? new OpsBitrixAPI({ webhookUrl: env.CLIENT_OPS_WEBHOOK_URL, botId: env.CLIENT_OPS_BOT_ID, botToken: env.CLIENT_OPS_BOT_TOKEN }) : null);
+    let googleOAuth = null, googleRead = null;
+    if (env.CLIENT_OPS_GOOGLE_CLIENT_ID && env.CLIENT_OPS_GOOGLE_CLIENT_SECRET) {
+      const vault = new TokenVault(store, env.CLIENT_OPS_TOKEN_ENCRYPTION_KEY);
+      googleOAuth = new GoogleOAuth({ store, vault, ownerId: env.CLIENT_OPS_OWNER_ID, clientId: env.CLIENT_OPS_GOOGLE_CLIENT_ID, clientSecret: env.CLIENT_OPS_GOOGLE_CLIENT_SECRET, callbackUrl: env.CLIENT_OPS_GOOGLE_CALLBACK_URL, allowedEmails: String(env.CLIENT_OPS_GOOGLE_ALLOWED_EMAILS || '').split(',').map(s => s.trim()).filter(Boolean) });
+      googleRead = new GoogleReadAPI(googleOAuth);
+    }
+    const tolkRead = env.CLIENT_OPS_TOLK_TOKEN ? new TolkReadAPI({ baseUrl: env.CLIENT_OPS_TOLK_BASE_URL, token: env.CLIENT_OPS_TOLK_TOKEN }) : null;
+    recoverInterrupted(engine);
+    const authorize = (req, res, next) => {
+      if (!equal(req.headers.authorization, `Bearer ${env.CLIENT_OPS_INGRESS_TOKEN}`)) return res.status(403).json({ ok: false, code: 'FORBIDDEN' });
+      next();
+    };
+    app.get('/client-ops/health', (_req, res) => res.json({ ok: true, mode: env.CLIENT_OPS_MODE, liveConnected: Boolean(live && api) }));
+    app.get('/client-ops/v1/status', authorize, (_req, res) => {
+      res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.list('sourceInbox').reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, rpaUsed: false });
+    });
+    app.get('/client-ops/oauth/google/callback', async (req, res) => {
+      res.set({ 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'none'; frame-ancestors 'none'" });
+      try {
+        if (!googleOAuth) throw new Error('GOOGLE_CONFIGURATION_REQUIRED');
+        const result = await googleOAuth.complete(req.query.state, req.query.code || '', Boolean(req.query.error));
+        engine.enqueue(`google-connected:${result.account}:${Date.now()}`, { kind: 'notify', recipientId: engine.ownerId, message: `Google ${result.account}: отдельное серверное подключение подтверждено. Права чтения будут проверены сборщиком. Отправка клиентам ещё не включена.` });
+        res.type('text/plain').send('Аккаунт Google подключён к серверу OSMI. Можно закрыть вкладку. Результат проверки придёт в личный бот Б24.');
+      } catch (error) { res.status(400).type('text/plain').send(/^[A-Z_]+$/.test(error.message) ? error.message : 'GOOGLE_AUTHORIZATION_FAILED'); }
+    });
+    app.post('/client-ops/v1/events', authorize, (req, res) => {
+      try {
+        const { type, event } = req.body || {};
+        if (!event || !['incoming', 'response', 'promise'].includes(type)) throw new Error('EVENT_TYPE_REQUIRED');
+        if (type === 'incoming' && typeof event.requiresAction !== 'boolean') throw new Error('REQUIRES_ACTION_BOOLEAN');
+        const result = type === 'incoming' ? engine.incoming(event) : type === 'response' ? engine.observedResponse(event) : engine.promise(event);
+        res.json({ ok: true, result });
+      } catch (error) { res.status(400).json({ ok: false, code: /^[A-Z_]+$/.test(error.message) ? error.message : 'INVALID_EVENT' }); }
+    });
+    app.post('/client-ops/v1/proposals', authorize, (req, res) => {
+      try { res.json({ ok: true, result: engine.proposeAction(req.body || {}) }); }
+      catch (error) { res.status(400).json({ ok: false, code: /^[A-Z_]+$/.test(error.message) ? error.message : 'INVALID_PROPOSAL' }); }
+    });
+    let running = null, stopping = false;
+    const once = async () => {
+      if (stopping || running) return;
+      running = (async () => {
+        if (live) {
+          try {
+            await pollBot(engine, api, { botId: env.CLIENT_OPS_BOT_ID, live, googleOAuth });
+            store.put('sourceHealth', 'work-bot', { source: 'work-bot', state: 'active', checkedAt: new Date().toISOString() });
+          } catch {
+            store.put('sourceHealth', 'work-bot', { source: 'work-bot', state: 'error', checkedAt: new Date().toISOString(), code: 'CHECK_BOT_ACCESS_AND_EVENT_COVERAGE' });
+          }
+        }
+        engine.tick();
+        if (live) await drainOutbox(engine, effect => api.transport(effect));
+        if (live && googleRead) for (const account of store.list('googleAccount')) {
+          const last = store.get('sourceHealth', 'gmail:' + account.id);
+          if (last && Date.now() - Date.parse(last.checkedAt) < 60_000) continue;
+          try {
+            const result = await collectGoogleMail(store, googleRead, account.id);
+            store.put('sourceHealth', 'gmail:' + account.id, { source: 'gmail:' + account.id, ...result, checkedAt: new Date().toISOString() });
+          } catch {
+            store.put('sourceHealth', 'gmail:' + account.id, { source: 'gmail:' + account.id, state: 'error', checkedAt: new Date().toISOString(), code: 'CHECK_DIRECT_GOOGLE_ACCESS' });
+          }
+        }
+        const readers = [
+          ...(live && tolkRead ? [['kontur-tolk', () => collectTolk(store, tolkRead)]] : []),
+          ...(live && env.CLIENT_OPS_DOCUMENT_SOURCE_ENABLED === 'true' ? [['b24-documents', () => collectDocumentChannel(store, api)]] : [])
+        ];
+        for (const [source, collect] of readers) {
+          const last = store.get('sourceHealth', source);
+          if (last && Date.now() - Date.parse(last.checkedAt) < 900_000) continue;
+          try { store.put('sourceHealth', source, { source, ...await collect(), checkedAt: new Date().toISOString() }); }
+          catch { store.put('sourceHealth', source, { source, state: 'error', checkedAt: new Date().toISOString(), code: 'CHECK_SOURCE_ACCESS_OR_CURSOR' }); }
+        }
+      })().catch(() => { console.error(JSON.stringify({ event: 'client_ops.cycle_failed', code: 'CHECK_ACCESS_OR_PENDING_ACTIONS' })); }).finally(() => { running = null; });
+      await running;
+    };
+    const timer = setInterval(once, 30_000); timer.unref();
+    console.log(JSON.stringify({ event: 'client_ops.started', mode: env.CLIENT_OPS_MODE }));
+    return { engine, once, stop: async () => { stopping = true; clearInterval(timer); await running; store.close(); } };
+  } catch (error) {
+    store?.close();
+    console.error(JSON.stringify({ event: 'client_ops.configuration_error', code: /^[A-Z_]+$/.test(error.message) ? error.message : 'CONFIGURATION_INVALID' }));
+    return { stop: async () => {} };
+  }
+}

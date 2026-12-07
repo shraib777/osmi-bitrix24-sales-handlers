@@ -1,0 +1,139 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+
+const fail = code => Object.assign(new Error(code), { code, knownFailure: true });
+const hash = value => createHash('sha256').update(value).digest('hex');
+const email = value => String(value || '').trim().toLowerCase();
+export const GOOGLE_SCOPES = ['openid', 'email', 'https://www.googleapis.com/auth/gmail.readonly', 'https://www.googleapis.com/auth/gmail.send', 'https://www.googleapis.com/auth/calendar.events', 'https://www.googleapis.com/auth/calendar.events.freebusy', 'https://www.googleapis.com/auth/drive.readonly'];
+
+export class TokenVault {
+  constructor(store, key) {
+    this.store = store; this.key = Buffer.from(key || '', 'base64');
+    if (this.key.length !== 32) throw fail('TOKEN_ENCRYPTION_KEY_REQUIRED');
+  }
+  save(id, value) {
+    const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', this.key, iv);
+    cipher.setAAD(Buffer.from(id));
+    const data = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()]);
+    this.store.put('credential', id, { iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') });
+  }
+  read(id) {
+    const row = this.store.get('credential', id); if (!row) return null;
+    try {
+      const decipher = createDecipheriv('aes-256-gcm', this.key, Buffer.from(row.iv, 'base64'));
+      decipher.setAAD(Buffer.from(id)); decipher.setAuthTag(Buffer.from(row.tag, 'base64'));
+      return JSON.parse(Buffer.concat([decipher.update(Buffer.from(row.data, 'base64')), decipher.final()]).toString('utf8'));
+    } catch { throw fail('TOKEN_DECRYPTION_FAILED'); }
+  }
+}
+
+export class GoogleOAuth {
+  constructor({ store, vault, ownerId, clientId, clientSecret, callbackUrl, allowedEmails, fetchImpl = fetch, now = () => Date.now() }) {
+    Object.assign(this, { store, vault, ownerId: String(ownerId), clientId, clientSecret, callbackUrl, fetch: fetchImpl, now });
+    this.allowed = new Set((allowedEmails || []).map(email));
+    const url = new URL(callbackUrl);
+    if (url.protocol !== 'https:' || url.search || url.hash || !clientId || !clientSecret || !this.allowed.size) throw fail('GOOGLE_CONFIGURATION_REQUIRED');
+  }
+  begin(actorId, requestedEmail) {
+    const account = email(requestedEmail);
+    if (String(actorId) !== this.ownerId) throw fail('ONLY_OWNER_CAN_CONNECT_ACCOUNT');
+    if (!this.allowed.has(account)) throw fail('GOOGLE_ACCOUNT_NOT_ALLOWED');
+    const state = randomBytes(32).toString('base64url'), verifier = randomBytes(48).toString('base64url');
+    const id = 'google-state:' + hash(state);
+    this.vault.save(id, { verifier });
+    this.store.put('oauthState', hash(state), { requestedEmail: account, actorId: this.ownerId, expiresAt: this.now() + 600_000, used: false });
+    const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+    url.search = new URLSearchParams({ client_id: this.clientId, redirect_uri: this.callbackUrl, response_type: 'code', scope: GOOGLE_SCOPES.join(' '), access_type: 'offline', prompt: 'consent', state, login_hint: account, code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url') }).toString();
+    return url.href;
+  }
+  async tokenRequest(values) {
+    const response = await this.fetch('https://oauth2.googleapis.com/token', { method: 'POST', redirect: 'error', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: this.clientId, client_secret: this.clientSecret, ...values }), signal: AbortSignal.timeout(20_000) });
+    if (!response.ok) throw fail('GOOGLE_TOKEN_REQUEST_FAILED');
+    const body = await response.json();
+    if (!body.access_token || !Number.isFinite(body.expires_in) || body.expires_in <= 0) throw fail('GOOGLE_TOKEN_RESULT_INVALID');
+    return body;
+  }
+  async complete(state, code, denied = false) {
+    if (typeof state !== 'string' || state.length > 200 || typeof code !== 'string' || code.length > 4096) throw fail('OAUTH_CALLBACK_INVALID');
+    const key = hash(state), saved = this.store.get('oauthState', key);
+    if (!saved || saved.used || saved.expiresAt < this.now() || saved.actorId !== this.ownerId) throw fail('OAUTH_STATE_INVALID_OR_EXPIRED');
+    this.store.transaction(() => {
+      const current = this.store.get('oauthState', key);
+      if (current.used) throw fail('OAUTH_STATE_ALREADY_USED');
+      this.store.put('oauthState', key, { ...current, used: true });
+    });
+    if (denied || !code) throw fail('GOOGLE_CONSENT_NOT_GRANTED');
+    const secret = this.vault.read('google-state:' + key);
+    const tokens = await this.tokenRequest({ grant_type: 'authorization_code', code, redirect_uri: this.callbackUrl, code_verifier: secret.verifier });
+    const response = await this.fetch('https://openidconnect.googleapis.com/v1/userinfo', { redirect: 'error', headers: { authorization: `Bearer ${tokens.access_token}` }, signal: AbortSignal.timeout(15_000) });
+    if (!response.ok) throw fail('GOOGLE_IDENTITY_UNCONFIRMED');
+    const identity = await response.json(), account = email(identity.email);
+    if (identity.email_verified !== true || account !== saved.requestedEmail || !this.allowed.has(account)) throw fail('GOOGLE_IDENTITY_MISMATCH');
+    const prior = this.vault.read('google:' + account), refreshToken = tokens.refresh_token || prior?.refreshToken;
+    if (!refreshToken) throw fail('GOOGLE_OFFLINE_ACCESS_REQUIRED');
+    const granted = new Set(String(tokens.scope || '').split(' '));
+    if (!GOOGLE_SCOPES.filter(s => !['openid', 'email'].includes(s)).every(s => granted.has(s))) throw fail('GOOGLE_PARTIAL_CONSENT');
+    this.vault.save('google:' + account, { accessToken: tokens.access_token, refreshToken, expiresAt: this.now() + tokens.expires_in * 1000 });
+    this.store.put('googleAccount', account, { id: account, connectedAt: new Date(this.now()).toISOString(), scopes: [...granted], state: 'connected_read_only', senderVerified: false });
+    return { account, state: 'connected_read_only' };
+  }
+  async accessToken(account) {
+    account = email(account);
+    if (!this.allowed.has(account)) throw fail('GOOGLE_ACCOUNT_NOT_ALLOWED');
+    const saved = this.vault.read('google:' + account);
+    if (!saved) throw fail('GOOGLE_ACCOUNT_NOT_CONNECTED');
+    if (saved.expiresAt > this.now() + 60_000) return saved.accessToken;
+    const next = await this.tokenRequest({ grant_type: 'refresh_token', refresh_token: saved.refreshToken });
+    this.vault.save('google:' + account, { accessToken: next.access_token, refreshToken: next.refresh_token || saved.refreshToken, expiresAt: this.now() + next.expires_in * 1000 });
+    return next.access_token;
+  }
+}
+
+export class GoogleReadAPI {
+  constructor(oauth, { fetchImpl = fetch } = {}) { this.oauth = oauth; this.fetch = fetchImpl; }
+  async get(account, url) {
+    const target = new URL(url);
+    if (target.origin !== 'https://www.googleapis.com' || !/^\/(gmail\/v1\/users\/me\/|calendar\/v3\/|drive\/v3\/)/.test(target.pathname)) throw fail('GOOGLE_API_TARGET_FORBIDDEN');
+    const response = await this.fetch(target.href, { redirect: 'error', headers: { authorization: `Bearer ${await this.oauth.accessToken(account)}` }, signal: AbortSignal.timeout(20_000) });
+    if (!response.ok) throw fail(response.status === 401 || response.status === 403 ? 'GOOGLE_ACCESS_REQUIRED' : 'GOOGLE_READ_FAILED');
+    return response.json();
+  }
+  messages(account, query, pageToken) {
+    const q = new URLSearchParams({ maxResults: '50', q: query }); if (pageToken) q.set('pageToken', pageToken);
+    return this.get(account, 'https://www.googleapis.com/gmail/v1/users/me/messages?' + q);
+  }
+  message(account, messageId) { return this.get(account, `https://www.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}?format=full`); }
+  events(account, calendarId, timeMin, timeMax, pageToken) {
+    const q = new URLSearchParams({ timeMin, timeMax, singleEvents: 'true', maxResults: '250', orderBy: 'startTime' }); if (pageToken) q.set('pageToken', pageToken);
+    return this.get(account, `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?${q}`);
+  }
+  file(account, fileId) { return this.get(account, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,modifiedTime,version,webViewLink,capabilities(canDownload)&supportsAllDrives=true`); }
+}
+
+export async function collectGoogleMail(store, api, account, { now = Date.now(), limit = 100 } = {}) {
+  const key = 'gmail:' + account, cursor = store.get('sourceCursor', key);
+  const since = cursor?.scanSince || cursor?.checkedThrough || new Date(now - 86400_000).toISOString();
+  const through = cursor?.scanThrough || new Date(now).toISOString();
+  // Overlap protects timestamp rounding and late-delivered records. ID receipts deduplicate it.
+  const after = Math.floor(new Date(since).getTime() / 1000) - 300;
+  let pageToken = cursor?.pageToken, seen = 0;
+  do {
+    const page = await api.messages(account, `after:${after} before:${Math.floor(Date.parse(through) / 1000) + 1} -in:trash -in:spam`, pageToken);
+    for (const candidate of page.messages || []) {
+      seen++;
+      const id = `${account}:${candidate.id}`;
+      if (store.get('sourceInbox', id)) continue;
+      const data = await api.message(account, candidate.id);
+      if (data.id !== candidate.id || !data.threadId) throw fail('GMAIL_MESSAGE_ID_UNCONFIRMED');
+      store.transaction(() => {
+        store.put('sourceInbox', id, { id, source: 'gmail', accountId: account, sourceId: data.id, sourceVersion: data.historyId || data.internalDate, threadId: data.threadId, sourceRef: `https://mail.google.com/mail/u/?authuser=${encodeURIComponent(account)}#all/${data.id}`, observedAt: new Date(now).toISOString(), acl: { account }, data, state: 'pending_processing' });
+      });
+    }
+    pageToken = page.nextPageToken;
+    if (pageToken && seen >= limit) {
+      store.put('sourceCursor', key, { checkedThrough: cursor?.checkedThrough || null, scanSince: since, scanThrough: through, pageToken });
+      return { state: 'catchup_pending', checked: seen };
+    }
+  } while (pageToken);
+  store.put('sourceCursor', key, { checkedThrough: through });
+  return { state: 'collected_pending_processing', checked: seen };
+}
