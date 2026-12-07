@@ -28,6 +28,16 @@ test('authenticated normalized ingress; forged HTTP actor has no command endpoin
   assert.equal(res.status, 404);
 });
 
+test('operator status requires authentication and exposes no credentials', async t => {
+  const ops = await setup(t);
+  assert.equal((await fetch(ops.base + '/client-ops/v1/status')).status, 403);
+  const response = await fetch(ops.base + '/client-ops/v1/status', { headers: { authorization: `Bearer ${token}` } });
+  const data = await response.json();
+  assert.equal(data.rpaUsed, false); assert.ok(data.installationId); assert.ok(data.processId);
+  assert.equal(JSON.stringify(data).includes(token), false);
+  assert.equal(data.googleAccounts, 0);
+});
+
 test('group message or forged identity cannot appoint PM; real owner private command can', async t => {
   const { engine } = await setup(t);
   processBotEvent(engine, botEvent(1, 1, '/pm 10 2 3', { chat: { type: 'chat' } }), { botId: 100 });

@@ -4,7 +4,7 @@ The production runtime is the existing Render service `osmi-bitrix24-sales-handl
 
 ## Persistence and isolation
 
-Proposed only; user declined this addition on 2026-12-07. No disk was created. Activation requires an alternative authorised durable store. A 1 GB persistent volume mounted at `/var/data` would hold SQLite receipts, exact approvals, bot cursors, source cursors and an encrypted OAuth token vault. Database path `/var/data/client-ops/state.sqlite`. Attach to the existing single-instance service; do not replace old environment values. Render documents a brief service interruption for disk-backed deployments. Public business documents remain at their original B24/Confluence/Google sources. This database is technical state, not a new user-facing document repository.
+The user authorised this addition on 2026-12-07 after initially declining it. A 1 GB persistent volume at $0.25/month was created at `/var/data` on the existing service. It holds SQLite receipts, exact approvals, bot cursors, source cursors and an encrypted OAuth token vault. Database path `/var/data/client-ops/state.sqlite`. Attach to the existing single-instance service; do not replace old environment values. Render documents a brief service interruption for disk-backed deployments. Public business documents remain at their original B24/Confluence/Google sources. This database is technical state, not a new user-facing document repository.
 
 RPA59 was created empty during initial setup but is unnecessary for response/promise control. It is not a runtime dependency or a write target. All pre-existing RPA stays unchanged/read-only. Ordinary CRM updates, timeline comments and PM-approved tasks use their native entities. The API guard remains defense in depth.
 

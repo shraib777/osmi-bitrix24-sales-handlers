@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual, randomUUID } from 'node:crypto';
 import { WorkingCalendar } from './calendar.mjs';
 import { openStore } from './store.mjs';
 import { OperationsEngine, drainOutbox, recoverInterrupted } from './engine.mjs';
@@ -19,6 +19,9 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
     if (!['observe', 'live'].includes(env.CLIENT_OPS_MODE)) throw new Error('CLIENT_OPS_MODE_REQUIRED');
     const calendar = new WorkingCalendar(JSON.parse(env.CLIENT_OPS_CALENDAR_JSON));
     store = await openStore(env.CLIENT_OPS_DB_PATH);
+    const installation = store.get('installation', 'identity') || { id: randomUUID(), createdAt: new Date().toISOString() };
+    store.put('installation', 'identity', installation);
+    const processId = randomUUID();
     const engine = new OperationsEngine(store, { ownerId: env.CLIENT_OPS_OWNER_ID, calendar, now });
     const live = env.CLIENT_OPS_MODE === 'live';
     const api = injectedApi || (live ? new OpsBitrixAPI({ webhookUrl: env.CLIENT_OPS_WEBHOOK_URL, botId: env.CLIENT_OPS_BOT_ID, botToken: env.CLIENT_OPS_BOT_TOKEN }) : null);
@@ -35,6 +38,9 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
       next();
     };
     app.get('/client-ops/health', (_req, res) => res.json({ ok: true, mode: env.CLIENT_OPS_MODE, liveConnected: Boolean(live && api) }));
+    app.get('/client-ops/v1/status', authorize, (_req, res) => {
+      res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.list('sourceInbox').reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, rpaUsed: false });
+    });
     app.get('/client-ops/oauth/google/callback', async (req, res) => {
       res.set({ 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'none'; frame-ancestors 'none'" });
       try {

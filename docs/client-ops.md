@@ -61,7 +61,7 @@ Before a client-channel executor is enabled it must re-read the actual conversat
 
 Live provisioning verified 2026-12-07: dedicated working bot `653` sent one technical status message to Mikhail (`1`); message `3106909` was verified by reading the same private dialogue. No client, colleague or project task was used for this smoke test. New RPA `59` was created empty, but the user questioned the need for it: timers and approvals do not require RPA. It is not a runtime dependency or a write target. Definitions and stage snapshots of all 15 pre-existing processes are unchanged. Existing RPA remains read-only; the defensive API guard remains. No RPA adapter is being connected.
 
-No live source subscription, production deployment, real PM reminder, task creation or client send has been performed by this branch. Activating the module still requires confirmed persistent storage/runtime/working calendars and source adapters. Full local suite: 230 tests passed, including 35 client-operations tests.
+No live source subscription, production deployment, real PM reminder, task creation or client send has been performed by this branch. Activating the module still requires confirmed persistent storage/runtime/working calendars and source adapters. Full local suite: 231 tests passed, including 36 client-operations tests.
 
 ## Official references checked 2026-12-07
 
@@ -78,4 +78,6 @@ Optional variables: `CLIENT_OPS_GOOGLE_CLIENT_ID`, `CLIENT_OPS_GOOGLE_CLIENT_SEC
 
 Live read-only source probes passed: 50 document-channel messages and 2 recent Tolk recordings with artifacts; no notifications, tasks or CRM writes were emitted. Attendance still requires B24 identity reconciliation before any full-summary delivery. The Google internal application and web client were created; account consent/token acquisition and API readiness still need end-to-end verification.
 
-The user declined adding a paid persistent disk on 2026-12-07. It was not purchased. Production activation stays disabled until an authorised durable store is available. The checked Render workspace has no Postgres instance. Do not silently use ephemeral SQLite, an unrelated demo database, a personal Telegram session or a Codex scheduled run as substitutes for the autonomous production system.
+The user initially declined adding a paid persistent disk, then explicitly authorised it ("давай в рендере купим"). A 1 GB disk at `/var/data`, $0.25/month, was created on the existing Render service; its first deploy is being verified. The checked Render workspace has no Postgres instance. Do not silently use ephemeral SQLite, an unrelated demo database, a personal Telegram session or a Codex scheduled run as substitutes for the autonomous production system.
+
+`GET /client-ops/v1/status` uses the ingress Bearer token and reports an installation identity, fresh process identity, queue counts and source health, without credential values. A stable installation ID across a fresh process is used for the restart persistence check.
