@@ -30,12 +30,6 @@ function mailText(payload) {
   if (payload.mimeType === 'text/html' && payload.body?.data) return Buffer.from(payload.body.data, 'base64url').toString('utf8').replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '').replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&');
   return '';
 }
-function transcriptText(value) {
-  if (Array.isArray(value)) return value.map(transcriptText).filter(Boolean).join('\n');
-  if (!value || typeof value !== 'object') return '';
-  if (typeof value.text === 'string') return value.text;
-  return Object.values(value).filter(x => x && typeof x === 'object').map(transcriptText).filter(Boolean).join('\n');
-}
 export function sourceText(row) {
   let text;
   if (row.source === 'gmail') {
@@ -46,7 +40,7 @@ export function sourceText(row) {
     if (/verification code|one.time|reset.*password|код (?:подтверждения|входа)|восстановлени[ея] парол/i.test(subject)) return { skipped: 'AUTHENTICATION_MESSAGE_EXCLUDED' };
     text = [...selected, mailText(row.data?.payload) || row.data?.snippet || ''].join('\n');
   } else if (row.source === 'kontur_tolk') {
-    text = `${row.data?.recording?.title || ''}\n${transcriptText(row.data?.artifacts?.transcriptionV2?.tracks)}`;
+    return { skipped: 'USE_NATIVE_TOLK_RESULTS' };
   } else if (row.source === 'bitrix_documents') text = row.data?.message?.text || '';
   else return { skipped: 'SOURCE_EXTRACTOR_NOT_CONNECTED' };
   text = redact(text).trim();
@@ -106,7 +100,7 @@ export class OpenAIAnalysis {
 }
 
 function sourceBatch(store, limit) {
-  const pending = store.sourceMetadata().filter(x => x.state === 'pending_processing').sort((a, b) => String(b.observedAt).localeCompare(String(a.observedAt)));
+  const pending = store.sourceMetadata().filter(x => x.state === 'pending_processing' && x.source !== 'kontur_tolk').sort((a, b) => String(b.observedAt).localeCompare(String(a.observedAt)));
   const groups = new Map();
   for (const row of pending) { if (!groups.has(row.source)) groups.set(row.source, []); groups.get(row.source).push(row); }
   const names = [...groups.keys()].sort(), result = [];
