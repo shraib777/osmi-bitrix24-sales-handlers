@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import { mountLinkedBilling } from './billing-app/routes.mjs';
+import { mountClientOpsSafely } from './client-ops/routes.mjs';
 import { startLegalArchiveSafely } from './legal-archive.mjs';
 import { BitrixClient } from './bitrix.mjs';
 import {
@@ -32,6 +33,7 @@ app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
 
 mountLinkedBilling(app,{enabled:process.env.LEGAL_BILLING_APP_ENABLED==='true'});
+const clientOps = await mountClientOpsSafely(app);
 
 app.get('/health', (_request, response) => {
   response.json({ ok: true });
@@ -168,7 +170,7 @@ for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
   clearInterval(scoringPollTimer);
   const deadline = setTimeout(() => process.exit(0), 25000);
   deadline.unref();
-  Promise.all([new Promise(resolve => server.close(resolve)), legalArchive?.stop(), scoringPollPromise])
+  Promise.all([new Promise(resolve => server.close(resolve)), legalArchive?.stop(), scoringPollPromise, clientOps.stop()])
     .finally(() => process.exit(0));
 });
 
