@@ -59,9 +59,9 @@ Before a client-channel executor is enabled it must re-read the actual conversat
 
 `node --test test/test/client-ops*.test.mjs` exercises timing across weekends/holidays, repeated messages, postponement, wrong approvers, changed PM/draft, task idempotency, ambiguous outcomes, recovery, HTTP authentication, private bot identity, cursor replay and isolated module failure. Run `node --test` for all legacy tests too.
 
-Live provisioning verified 2026-12-07: dedicated working bot `653` sent one technical status message to Mikhail (`1`); message `3106909` was verified by reading the same private dialogue. No client, colleague or project task was used for this smoke test. New dedicated RPA `59` ("OSMI — контроль обращений и обещаний") has five new stages; definitions and stage snapshots of all 15 pre-existing processes are unchanged. Existing RPA remains read-only. This is an empty control process, not a connected source subscription. The dedicated bot credential intentionally has no RPA scope; any future runtime RPA adapter needs separately verified access and must use the new-ID registry.
+Live provisioning verified 2026-12-07: dedicated working bot `653` sent one technical status message to Mikhail (`1`); message `3106909` was verified by reading the same private dialogue. No client, colleague or project task was used for this smoke test. New RPA `59` was created empty, but the user questioned the need for it: timers and approvals do not require RPA. It is not a runtime dependency or a write target. Definitions and stage snapshots of all 15 pre-existing processes are unchanged. Existing RPA remains read-only; the defensive API guard remains. No RPA adapter is being connected.
 
-No live source subscription, production deployment, real PM reminder, task creation or client send has been performed by this branch. Activating the module still requires confirmed persistent storage/runtime/working calendars and source adapters. Full local suite: 217 tests passed, including 22 client-operations tests.
+No live source subscription, production deployment, real PM reminder, task creation or client send has been performed by this branch. Activating the module still requires confirmed persistent storage/runtime/working calendars and source adapters. Full local suite: 230 tests passed, including 35 client-operations tests.
 
 ## Official references checked 2026-12-07
 
@@ -69,3 +69,13 @@ No live source subscription, production deployment, real PM reminder, task creat
 - [Bot event fetch and cursor semantics](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/events/event-get.html)
 - [Event identity and command payload](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/events/events.html)
 - [Bot message send](https://github.com/bitrix24/b24restdocs/blob/main/api-reference/chat-bots/chat-bots-v2/imbot.v2/messages/chat-message-send.md)
+
+## Direct provider connection prepared 2026-12-07
+
+See `client-ops-autonomous-plan.md`. The user requires the target runtime to operate without Codex. Direct Google OAuth with encrypted offline refresh tokens, owner-only `/connectgoogle <allowed-email>`, `/status`, Gmail intake and Tolk/document-channel intake are implemented. Calendar event and Drive metadata adapters are also provided. Raw intake is explicitly `pending_processing`: this is not yet a full sales/project classifier, CRM updater or an email sender.
+
+Optional variables: `CLIENT_OPS_GOOGLE_CLIENT_ID`, `CLIENT_OPS_GOOGLE_CLIENT_SECRET`, `CLIENT_OPS_GOOGLE_CALLBACK_URL`, `CLIENT_OPS_GOOGLE_ALLOWED_EMAILS` (comma-separated exact corporate identities), `CLIENT_OPS_TOKEN_ENCRYPTION_KEY` (base64 of 32 random bytes), `CLIENT_OPS_TOLK_BASE_URL`, `CLIENT_OPS_TOLK_TOKEN`, `CLIENT_OPS_DOCUMENT_SOURCE_ENABLED`. All remain behind the existing disabled-by-default module gate. Never copy Codex connector tokens into this configuration.
+
+Live read-only source probes passed: 50 document-channel messages and 2 recent Tolk recordings with artifacts; no notifications, tasks or CRM writes were emitted. Attendance still requires B24 identity reconciliation before any full-summary delivery. The Google internal application and web client were created; account consent/token acquisition and API readiness still need end-to-end verification.
+
+The user declined adding a paid persistent disk on 2026-12-07. It was not purchased. Production activation stays disabled until an authorised durable store is available. The checked Render workspace has no Postgres instance. Do not silently use ephemeral SQLite, an unrelated demo database, a personal Telegram session or a Codex scheduled run as substitutes for the autonomous production system.

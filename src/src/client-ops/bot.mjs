@@ -1,4 +1,4 @@
-export function processBotEvent(engine, event, { botId, live = false }) {
+export function processBotEvent(engine, event, { botId, live = false, googleOAuth = null }) {
   return engine.store.transaction(() => {
     const key = String(event.eventId);
     if (!/^\d+$/.test(key)) throw new Error('BOT_EVENT_ID_REQUIRED');
@@ -12,7 +12,15 @@ export function processBotEvent(engine, event, { botId, live = false }) {
     const [command, ...args] = raw.trim().split(/\s+/);
     let message;
     try {
-      if (command === '/pm') {
+      if (command === '/connectgoogle') {
+        if (actorId !== engine.ownerId) throw new Error('ONLY_OWNER_CAN_CONNECT_ACCOUNT');
+        if (!googleOAuth) throw new Error('GOOGLE_CONFIGURATION_REQUIRED');
+        message = `Подключение отдельного аккаунта Google для сервера (ссылка действует 10 минут):\n${googleOAuth.begin(actorId, args[0])}\nДоступ Codex не используется. Отправка клиентам этим действием не включается.`;
+      } else if (command === '/status') {
+        if (actorId !== engine.ownerId) throw new Error('ONLY_OWNER_CAN_VIEW_SYSTEM_STATUS');
+        const accounts = engine.store.list('googleAccount');
+        message = `Рабочий бот: подключён.\nGoogle: ${accounts.length} подключённых аккаунтов.\nЗаписей источников, ожидающих обработки: ${engine.store.list('sourceInbox').filter(x => x.state === 'pending_processing').length}.\nСостояние источников:\n${engine.store.list('sourceHealth').map(x => `${x.source}: ${x.state}`).join('\n') || 'Непрерывные источники пока не подключены.'}\nРПА для контроля сроков не используется.`;
+      } else if (command === '/pm') {
         if (args.length !== 3 || !args.every(x => /^[1-9]\d*$/.test(x))) throw new Error('FORMAT_PM_PROJECT_USER_HEAD');
         engine.assignPM({ projectId: args[0], pmId: args[1], headId: args[2], actorId });
         message = `PM проекта ${args[0]} назначен: ${args[1]}. Руководитель: ${args[2]}.`;

@@ -3,7 +3,7 @@ const required = ['CLIENT_OPS_WEBHOOK_URL', 'CLIENT_OPS_BOT_TOKEN', 'CLIENT_OPS_
 const missing = required.filter(key => !process.env[key]);
 const plan = {
   bot: { code: 'osmi.client.operations', properties: { name: 'OSMI — рабочий помощник', workPosition: 'Продажи и проекты' }, type: 'bot', eventMode: 'fetch', botToken: '<secret-from-environment>' },
-  commands: ['pm', 'approve', 'reject', 'pending'],
+  commands: ['pm', 'approve', 'reject', 'pending', 'connectgoogle', 'status'],
   methodsRequired: ['imbot.v2.Bot.register', 'imbot.v2.Command.register', 'imbot.v2.Event.get', 'imbot.v2.Chat.Message.send', 'tasks.task.add', 'tasks.task.get', 'sonet_group.get'],
   writes: apply, missingEnvironmentNames: missing
 };
