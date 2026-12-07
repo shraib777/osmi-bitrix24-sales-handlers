@@ -40,6 +40,11 @@ test('operator status requires authentication and exposes no credentials', async
   const probe = await fetch(ops.base + '/client-ops/v1/google/probe', { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ account: 'stranger@osmi.example' }) });
   assert.equal(probe.status, 400);
   assert.equal((await probe.json()).code, 'GOOGLE_ACCOUNT_NOT_CONNECTED');
+  assert.equal((await fetch(ops.base + '/client-ops/v1/analysis/diagnostics')).status, 403);
+  ops.engine.store.put('rejectedAnalysis', 'test', { id: 'test', code: 'MODEL_EVIDENCE_INVALID', diagnostics: [{ kind: 'facts', index: 0, quoteLength: 10, literalMatch: false, normalizedMatch: false }], value: { private: 'DO_NOT_EXPOSE_SOURCE_TEXT' }, acl: { private: true } });
+  const diagnostics = await (await fetch(ops.base + '/client-ops/v1/analysis/diagnostics', { headers: { authorization: `Bearer ${token}` } })).json();
+  assert.equal(diagnostics.rejected.length, 1);
+  assert.equal(JSON.stringify(diagnostics).includes('DO_NOT_EXPOSE_SOURCE_TEXT'), false);
 });
 
 test('group message or forged identity cannot appoint PM; real owner private command can', async t => {

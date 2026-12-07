@@ -87,3 +87,34 @@ test('server restart does not repeat interrupted paid generations', async t => {
   recoverAnalysis(store);
   assert.equal(store.get('sourceInbox', row.id).holdCode, 'OPENAI_RESULT_UNKNOWN_AFTER_RESTART');
 });
+
+test('quote matching tolerates line wrapping but still rejects altered wording', async () => {
+  const model = value => new OpenAIAnalysis({ apiKey: 'secret', fetchImpl: async () => ok(value) });
+  const whitespace = { ...result(), commitments: [{ ...result().commitments[0], quote: 'Постараюсь прислать\nмакеты завтра утром' }] };
+  assert.ok(await model(whitespace).analyze(text));
+  const changed = { ...result(), commitments: [{ ...result().commitments[0], quote: 'Пришлю макеты завтра утром' }] };
+  await assert.rejects(model(changed).analyze(text), /EVIDENCE_INVALID/);
+});
+
+test('rejected evidence is retained privately with ACL and does not stall the next source', async t => {
+  const store = await setup(t); store.put('sourceInbox', 'm2', { ...row, id: 'm2' }); let calls = 0;
+  const model = new OpenAIAnalysis({ apiKey: 'secret', fetchImpl: async () => { calls++; return ok(calls === 1 ? { ...result(), commitments: [{ ...result().commitments[0], quote: 'НЕСУЩЕСТВУЮЩАЯ ЦИТАТА' }] } : result()); } });
+  assert.equal((await processSources(store, model)).processed, 1);
+  assert.equal(calls, 2); assert.equal(store.list('rejectedAnalysis').length, 1);
+  const rejected = store.list('rejectedAnalysis')[0];
+  assert.deepEqual(rejected.acl, row.acl); assert.equal(rejected.diagnostics[0].normalizedMatch, false);
+  assert.equal(store.list('sourceAnalysis').length, 1); assert.equal(store.list('outbox').length, 0);
+});
+
+test('historical meeting backlog cannot starve the mailbox or document source', async t => {
+  const store = await setup(t); const seen = [];
+  for (let i = 0; i < 10; i++) store.put('sourceInbox', 'tolk' + i, { ...row, id: 'tolk' + i, source: 'kontur_tolk', data: { artifacts: { transcriptionV2: { tracks: [{ text }] } } }, observedAt: '2026-12-07T12:00:00Z' });
+  store.put('sourceInbox', 'gmail1', { ...row, id: 'gmail1', source: 'gmail', data: { payload: { mimeType: 'text/plain', body: { data: Buffer.from(text).toString('base64url') } } } });
+  const model = new OpenAIAnalysis({ apiKey: 'secret', fetchImpl: async () => { seen.push(true); return ok(result()); } });
+  await processSources(store, model, { limit: 1 });
+  await processSources(store, model, { limit: 1 });
+  assert.equal(store.get('sourceInbox', 'gmail1').state, 'analyzed_context_pending');
+  await processSources(store, model, { limit: 1 });
+  assert.equal(store.list('sourceAnalysis').length, 3);
+  assert.equal(store.get('modelScheduler', 'cursor').lastSource, 'kontur_tolk');
+});
