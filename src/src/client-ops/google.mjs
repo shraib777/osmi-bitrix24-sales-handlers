@@ -130,6 +130,12 @@ export class GoogleReadAPI {
     if([404,410].includes(response.status))return;
     if(!response.ok){if(response.status>=400&&response.status<500&&![408,429].includes(response.status))throw fail('CALENDAR_CANCEL_REJECTED');throw Error('CALENDAR_CANCEL_OUTCOME_UNKNOWN');}
   }
+  async moveCalendarEvent(account,eventId,patch,etag){
+    if(!/^[a-f0-9]{64}$/.test(eventId)||typeof etag!=='string'||!/^"[^"\r\n]{1,250}"$/.test(etag))throw fail('CALENDAR_EVENT_VERSION_REQUIRED');
+    if(Object.keys(patch).some(k=>!['start','end','extendedProperties'].includes(k))||!patch.extendedProperties?.private?.osmiMoveIntentId)throw fail('CALENDAR_MOVE_RECEIPT_REQUIRED');
+    const response=await this.fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${eventId}?sendUpdates=all`,{method:'PATCH',redirect:'error',headers:{authorization:`Bearer ${await this.oauth.accessToken(account)}`,'content-type':'application/json','If-Match':etag},body:JSON.stringify(patch),signal:AbortSignal.timeout(20000)});
+    if(!response.ok){if(response.status>=400&&response.status<500&&![408,429].includes(response.status))throw fail(response.status===412?'CALENDAR_EVENT_CHANGED':'CALENDAR_MOVE_REJECTED');throw Error('CALENDAR_MOVE_OUTCOME_UNKNOWN');}return response.json();
+  }
   file(account, fileId) { return this.get(account, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,modifiedTime,version,webViewLink,capabilities(canDownload)&supportsAllDrives=true`); }
 }
 

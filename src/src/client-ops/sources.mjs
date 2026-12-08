@@ -33,6 +33,11 @@ export class TolkReadAPI {
     const response=await this.fetch(`${this.base}/api/Rooms/${name}`,{method:'PUT',redirect:'error',headers:{'X-Auth-Token':this.token,'content-type':'application/json',accept:'application/json'},body:JSON.stringify(params),signal:AbortSignal.timeout(20000)});
     if(!response.ok){if(response.status>=400&&response.status<500&&![408,429].includes(response.status))throw fail('TOLK_ROOM_CREATE_REJECTED');throw Error('TOLK_ROOM_OUTCOME_UNKNOWN');}return response.json();
   }
+  async extendBookingRoom(name,expiresAt){
+    if(!/^osmi[a-f0-9]{64}$/.test(name)||!Number.isFinite(Date.parse(expiresAt)))throw fail('TOLK_BOOKING_ROOM_INVALID');
+    const response=await this.fetch(`${this.base}/api/Rooms/${name}/anonymousAccess`,{method:'PUT',redirect:'error',headers:{'X-Auth-Token':this.token,'content-type':'application/json',accept:'application/json'},body:JSON.stringify({anonymousAccessExpirationDate:expiresAt}),signal:AbortSignal.timeout(20000)});
+    if(!response.ok){if(response.status>=400&&response.status<500&&![408,429].includes(response.status))throw fail('TOLK_ROOM_EXTEND_REJECTED');throw Error('TOLK_ROOM_EXTEND_UNKNOWN');}return response.json();
+  }
 }
 
 export async function collectTolk(store, api, { now = Date.now() } = {}) {
