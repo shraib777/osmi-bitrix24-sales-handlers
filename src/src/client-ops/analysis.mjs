@@ -123,7 +123,8 @@ export async function processSources(store, model, { now = Date.now(), limit = 2
     const extracted=sourceText(source);return extracted.text?model.reservation(extracted.text):null;
   }});
   const health = store.get('sourceHealth', 'openai-analysis');
-  if (health?.retryAt && Date.parse(health.retryAt) > now) return { state: health.state, processed: 0 };
+  const budgetChanged=['daily_budget_exhausted','lifetime_budget_exhausted'].includes(health?.state)&&(health.dailyTokens!==dailyTokens||health.lifetimeTokens!==lifetimeTokens);
+  if (health?.retryAt && Date.parse(health.retryAt) > now && !budgetChanged) return { state: health.state, processed: 0 };
   const day = new Date(now).toISOString().slice(0, 10), at = new Date(now).toISOString();
   const ledger = store.get('modelBudget', day) || { id: day, reserved: 0, calls: 0 };
   const lifetime = store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 };
@@ -139,7 +140,7 @@ export async function processSources(store, model, { now = Date.now(), limit = 2
     const reservation = model.reservation(extracted.text);
     if (ledger.reserved + reservation > dailyTokens || lifetime.reserved + reservation > lifetimeTokens) {
       const state = lifetime.reserved + reservation > lifetimeTokens ? 'lifetime_budget_exhausted' : 'daily_budget_exhausted';
-      store.put('sourceHealth', 'openai-analysis', { source: 'openai-analysis', state, checkedAt: at, retryAt: new Date(now + 3600_000).toISOString() });
+      store.put('sourceHealth', 'openai-analysis', { source: 'openai-analysis', state, dailyTokens,lifetimeTokens,checkedAt: at, retryAt: new Date(now + 3600_000).toISOString() });
       return { state, processed };
     }
     // Durable reservation precedes every paid call. It remains charged on timeout/crash.
