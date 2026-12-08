@@ -150,3 +150,23 @@ test('large persisted backlog recovers within a 64MB JS heap without loading sou
   `, path], { encoding: 'utf8', timeout: 30_000 });
   assert.equal(child.status, 0, child.stderr); assert.match(child.stdout, /bounded-memory-ok/);
 });
+
+test('oversized reservation cannot block an affordable source and existing unknown charges stay reserved',async t=>{
+ const store=await setup(t),now=Date.parse('2026-12-08T10:00:00Z');store.put('sourceInbox',row.id,{...row,observedAt:'2026-12-08T12:00:00Z',data:{message:{text:'expensive'}}});store.put('sourceInbox','small',{...row,id:'small',data:{message:{text:'small'}}});
+ store.put('modelBudget','2026-12-08',{id:'2026-12-08',reserved:90,calls:1});store.put('modelBudgetTotal','all',{reserved:90,calls:1});
+ const seen=[],model={model:'fixture',reservation:text=>text==='expensive'?100:5,analyze:async text=>{seen.push(text);return{responseId:'confirmed',usage:{total:3},value:result()};}};
+ const out=await processSources(store,model,{now,limit:1,dailyTokens:100,lifetimeTokens:1000});assert.equal(out.processed,1);assert.deepEqual(seen,['small']);assert.equal(store.get('modelBudgetTotal','all').reserved,93);assert.equal(store.get('sourceInbox',row.id).state,'pending_processing');
+});
+test('a new affordable message or a new budget day resumes a budget-only pause without lifting caps',async t=>{
+ const store=await setup(t),now=Date.parse('2026-12-08T23:59:00Z');store.put('sourceInbox',row.id,{...row,data:{message:{text:'large'}}});
+ const seen=[],model={model:'fixture',reservation:text=>text==='large'?20:5,analyze:async text=>{seen.push(text);return{responseId:'r'+seen.length,usage:{total:2},value:result()};}};
+ store.put('modelBudget','2026-12-08',{id:'2026-12-08',reserved:90,calls:1});store.put('modelBudgetTotal','all',{reserved:90,calls:1});
+ assert.equal((await processSources(store,model,{now,dailyTokens:100,lifetimeTokens:1000})).state,'daily_budget_exhausted');
+ store.put('sourceInbox','new',{...row,id:'new',data:{message:{text:'small'}}});await processSources(store,model,{now:now+1000,dailyTokens:100,lifetimeTokens:1000});assert.deepEqual(seen,['small']);
+ await processSources(store,model,{now:now+120000,dailyTokens:100,lifetimeTokens:1000});assert.deepEqual(seen,['small','large']);
+});
+test('rejected generations count toward the paid-attempt limit even when more sources are ready',async t=>{
+ const store=await setup(t);store.put('sourceInbox','another',{...row,id:'another'});let calls=0;
+ const model=new OpenAIAnalysis({apiKey:'synthetic',fetchImpl:async()=>{calls++;return ok({...result(),facts:[{kind:'need',value:'invented',quote:'NOT IN SOURCE'}]});}});
+ await processSources(store,model,{limit:1});assert.equal(calls,1);assert.equal(store.list('rejectedAnalysis').length,1);
+});

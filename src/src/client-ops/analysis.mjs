@@ -103,8 +103,8 @@ export class OpenAIAnalysis {
   }
 }
 
-function sourceBatch(store, limit) {
-  const pending = store.sourceMetadata().filter(x => x.state === 'pending_processing' && x.source !== 'kontur_tolk').sort((a, b) => Number(Boolean(store.get('crmContext',b.id)))-Number(Boolean(store.get('crmContext',a.id)))||String(b.observedAt).localeCompare(String(a.observedAt)));
+function sourceBatch(store, limit, budgetKey) {
+  const pending = store.sourceMetadata().filter(x => x.state === 'pending_processing' && x.source !== 'kontur_tolk' && (!budgetKey || x.budgetDeferredKey!==budgetKey)).sort((a, b) => Number(Boolean(store.get('crmContext',b.id)))-Number(Boolean(store.get('crmContext',a.id)))||String(b.observedAt).localeCompare(String(a.observedAt)));
   const groups = new Map();
   for (const row of pending) { if (!groups.has(row.source)) groups.set(row.source, []); groups.get(row.source).push(row); }
   const names = [...groups.keys()].sort(), result = [];
@@ -132,14 +132,19 @@ export async function processSources(store, model, { now = Date.now(), limit = 2
     const source=store.get('sourceInbox',record.sourceId);if(!source||source.sourceVersion!==record.sourceVersion)return null;
     const extracted=sourceText(source);return extracted.text?model.reservation(extracted.text):null;
   }});
-  const health = store.get('sourceHealth', 'openai-analysis');
-  const budgetChanged=['daily_budget_exhausted','lifetime_budget_exhausted'].includes(health?.state)&&(health.dailyTokens!==dailyTokens||health.lifetimeTokens!==lifetimeTokens);
-  if (health?.retryAt && Date.parse(health.retryAt) > now && !budgetChanged) return { state: health.state, processed: 0 };
   const day = new Date(now).toISOString().slice(0, 10), at = new Date(now).toISOString();
   const ledger = store.get('modelBudget', day) || { id: day, reserved: 0, calls: 0 };
   const lifetime = store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 };
-  let processed = 0;
-  for (const meta of sourceBatch(store, limit)) {
+  const budgetKey=()=>digest([VERSION,model.model,day,dailyTokens,lifetimeTokens,ledger.reserved,lifetime.reserved]);
+  const queueKey=()=>digest(store.sourceMetadata().filter(s=>s.state==='pending_processing'&&s.source!=='kontur_tolk').map(s=>[s.id,s.sourceVersion]));
+  const health = store.get('sourceHealth', 'openai-analysis');
+  const budgetPause=['daily_budget_exhausted','lifetime_budget_exhausted'].includes(health?.state);
+  const budgetChanged=budgetPause&&(health.budgetKey!==budgetKey()||health.queueKey!==queueKey());
+  if (health?.retryAt && Date.parse(health.retryAt) > now && !budgetChanged) return { state: health.state, processed: 0 };
+  let processed = 0,attempted=0,deferred=0;
+  // Bounded reads, bounded paid attempts; a large source must not block smaller mail.
+  for (const meta of sourceBatch(store, Math.max(limit,40),budgetKey())) {
+    if(attempted>=limit)break;
     store.put('modelScheduler', 'cursor', { lastSource: meta.source });
     if (meta.serializedBytes > 2_000_000) { store.patchSource(meta.id, { state: 'analysis_held', holdCode: 'LARGE_SOURCE_NEEDS_STREAMING' }); continue; }
     const row = store.get('sourceInbox', meta.id);
@@ -149,12 +154,12 @@ export async function processSources(store, model, { now = Date.now(), limit = 2
     if (extracted.skipped) { store.put('sourceInbox', row.id, { ...row, state: 'analysis_held', holdCode: extracted.skipped }); continue; }
     const reservation = model.reservation(extracted.text);
     if (ledger.reserved + reservation > dailyTokens || lifetime.reserved + reservation > lifetimeTokens) {
-      const state = lifetime.reserved + reservation > lifetimeTokens ? 'lifetime_budget_exhausted' : 'daily_budget_exhausted';
-      store.put('sourceHealth', 'openai-analysis', { source: 'openai-analysis', state, dailyTokens,lifetimeTokens,checkedAt: at, retryAt: new Date(now + 3600_000).toISOString() });
-      return { state, processed };
+      store.patchSource(row.id,{budgetDeferredKey:budgetKey(),budgetDeferredReason:lifetime.reserved+reservation>lifetimeTokens?'lifetime_budget_exhausted':'daily_budget_exhausted'});deferred++;
+      continue;
     }
     // Durable reservation precedes every paid call. It remains charged on timeout/crash.
     let call;
+    attempted++;
     store.transaction(() => {
       ledger.reserved += reservation; ledger.calls++; lifetime.reserved += reservation; lifetime.calls++;
       store.put('modelBudget', day, ledger); store.put('modelBudgetTotal', 'all', lifetime);
@@ -184,7 +189,12 @@ export async function processSources(store, model, { now = Date.now(), limit = 2
       return { state: 'blocked', processed, code };
     }
   }
-  store.put('sourceHealth', 'openai-analysis', { source: 'openai-analysis', state: 'processing_evidence_only', processed, checkedAt: at });
+  if(!processed&&!sourceBatch(store,1,budgetKey()).length&&store.sourceMetadata().some(s=>s.state==='pending_processing'&&s.source!=='kontur_tolk'&&s.budgetDeferredKey===budgetKey())){
+    const state=store.sourceMetadata().some(s=>s.state==='pending_processing'&&s.budgetDeferredKey===budgetKey()&&s.budgetDeferredReason==='lifetime_budget_exhausted')?'lifetime_budget_exhausted':'daily_budget_exhausted';
+    store.put('sourceHealth','openai-analysis',{source:'openai-analysis',state,dailyTokens,lifetimeTokens,budgetKey:budgetKey(),queueKey:queueKey(),checkedAt:at,retryAt:new Date(now+3600_000).toISOString()});
+    return {state,processed};
+  }
+  store.put('sourceHealth', 'openai-analysis', { source: 'openai-analysis', state: 'processing_evidence_only', processed, deferred, checkedAt: at });
   return { state: 'processing_evidence_only', processed };
 }
 
