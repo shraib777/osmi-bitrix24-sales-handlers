@@ -9,6 +9,7 @@ import { TolkReadAPI, collectTolk, collectDocumentChannel } from './sources.mjs'
 import { OpenAIAnalysis, processSources, recoverAnalysis } from './analysis.mjs';
 import { materializeNativeMeetings } from './tolk-native.mjs';
 import { refreshMeetingIdentities, planMeetingDeliveries, pollMeetingBot, transportMeeting } from './meeting-delivery.mjs';
+import { GoogleMailSender } from './mail-sender.mjs';
 
 function equal(a, b) { const x = Buffer.from(a || ''), y = Buffer.from(b || ''); return x.length === y.length && timingSafeEqual(x, y); }
 
@@ -45,7 +46,7 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
     };
     app.get('/client-ops/health', (_req, res) => res.json({ ok: true, mode: env.CLIENT_OPS_MODE, liveConnected: Boolean(live && api) }));
     app.get('/client-ops/v1/status', authorize, (_req, res) => {
-      res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.sourceMetadata().reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, nativeMeetings: store.count('nativeMeeting'), meetingDelivery: { connected: Boolean(meetingApi), enabled: env.CLIENT_OPS_MEETING_DELIVERY_ENABLED === 'true', completed: store.count('meetingDelivery'), matchedIdentities: store.list('meetingIdentity').filter(i => i.state === 'matched').length }, analysis: { connected: Boolean(analysis), records: store.count('sourceAnalysis'), budget: store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 }, externalActionsEnabled: false }, rpaUsed: false });
+      res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.sourceMetadata().reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, nativeMeetings: store.count('nativeMeeting'), sourcePayloadBytes: store.sourcePayloadBytes(), meetingDelivery: { connected: Boolean(meetingApi), enabled: env.CLIENT_OPS_MEETING_DELIVERY_ENABLED === 'true', completed: store.count('meetingDelivery'), matchedIdentities: store.list('meetingIdentity').filter(i => i.state === 'matched').length }, analysis: { connected: Boolean(analysis), records: store.count('sourceAnalysis'), budget: store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 }, externalActionsEnabled: false }, rpaUsed: false });
     });
     app.post('/client-ops/v1/google/probe', authorize, async (req, res) => {
       try {
@@ -55,6 +56,14 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
         for (const [source, health] of Object.entries(result)) store.put('sourceHealth', `${source}:${account}`, { source: `${source}:${account}`, ...health, checkedAt: new Date().toISOString() });
         res.json({ ok: true, result });
       } catch (error) { res.status(400).json({ ok: false, code: /^[A-Z_]+$/.test(error.message) ? error.message : 'GOOGLE_PROBE_FAILED' }); }
+    });
+    app.post('/client-ops/v1/google/sender/probe', authorize, async (req, res) => {
+      try {
+        if (!googleOAuth || !googleRead) throw new Error('GOOGLE_CONFIGURATION_REQUIRED');
+        const account = String(req.body?.account || '').trim().toLowerCase();
+        const result = await new GoogleMailSender(googleOAuth, googleRead, store).probe(account);
+        res.json({ ok: true, result });
+      } catch (error) { res.status(400).json({ ok: false, code: /^[A-Z_]+$/.test(error.message) ? error.message : 'SENDER_PROBE_FAILED' }); }
     });
     app.get('/client-ops/v1/analysis/diagnostics', authorize, (_req, res) => {
       res.set('cache-control', 'no-store').json({ ok: true, accepted: store.count('sourceAnalysis'), rejected: store.list('rejectedAnalysis').map(row => ({ id: row.id, code: row.code, diagnostics: row.diagnostics })), held: store.sourceMetadata().filter(row => row.state === 'analysis_held').reduce((counts, row) => { counts[row.holdCode] = (counts[row.holdCode] || 0) + 1; return counts; }, {}) });
