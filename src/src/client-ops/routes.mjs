@@ -14,6 +14,7 @@ import { previewCRM, processCRM,previewConfirmedMail } from './crm-context.mjs';
 import { collectAvailability, processCalendarRequests } from './availability.mjs';
 import { processScheduling, collectJointAvailability, resolveParticipants } from './scheduling.mjs';
 import {previewIncoming,processIncoming} from './incoming.mjs';
+import {verifyChatWebhook,receiveChatUpdate} from './project-chat-ingress.mjs';
 
 function equal(a, b) { const x = Buffer.from(a || ''), y = Buffer.from(b || ''); return x.length === y.length && timingSafeEqual(x, y); }
 
@@ -53,6 +54,14 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
       res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.sourceMetadata().reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, nativeMeetings: store.count('nativeMeeting'), sourcePayloadBytes: store.sourcePayloadBytes(), meetingDelivery: { connected: Boolean(meetingApi), enabled: env.CLIENT_OPS_MEETING_DELIVERY_ENABLED === 'true', completed: store.count('meetingDelivery'), matchedIdentities: store.list('meetingIdentity').filter(i => i.state === 'matched').length }, analysis: { connected: Boolean(analysis), records: store.count('sourceAnalysis'), budget: store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 }, budgetMigration: store.get('modelBudgetMigration','usage-v1'), externalActionsEnabled: env.CLIENT_OPS_CRM_MODE === 'apply' }, crm: { mode: env.CLIENT_OPS_CRM_MODE === 'apply' ? 'apply' : 'preview', contexts: store.count('crmContext'), updates: store.list('crmUpdate').reduce((counts,row)=>{counts[row.state]=(counts[row.state]||0)+1;return counts;},{}), jobs: store.list('crmJob').reduce((counts,row)=>{counts[row.state]=(counts[row.state]||0)+1;return counts;},{}) }, rpaUsed: false });
     });
     app.get('/client-ops/v1/crm/queue', authorize, (_req,res)=>res.set('cache-control','no-store').json({ok:true,jobs:store.list('crmJob').slice(-30),previews:store.list('crmPreview').slice(-30)}));
+    for(const channel of ['telegram','max'])app.post(`/client-ops/webhooks/${channel}`,(req,res)=>{
+      const expected=env[channel==='telegram'?'CLIENT_OPS_TELEGRAM_WEBHOOK_SECRET':'CLIENT_OPS_MAX_WEBHOOK_SECRET'];
+      const header=channel==='telegram'?'x-telegram-bot-api-secret-token':'x-max-bot-api-secret';
+      if(!verifyChatWebhook(channel,req.headers[header],expected))return res.status(403).json({ok:false,code:'FORBIDDEN'});
+      try{if(Buffer.byteLength(JSON.stringify(req.body||{}))>256000)return res.status(413).json({ok:false,code:'CHAT_EVENT_TOO_LARGE'});const result=receiveChatUpdate(store,channel,req.body);res.json({ok:true,state:result.state});}
+      catch(error){res.status(400).json({ok:false,code:error.code||'CHAT_EVENT_INVALID'});}
+    });
+    app.get('/client-ops/v1/tenders/queue',authorize,(_req,res)=>res.set('cache-control','no-store').json({ok:true,notices:store.list('tenderNotice'),candidates:store.list('tenderCandidate'),documentReviewEnabled:false}));
     app.get('/client-ops/v1/incoming/queue',authorize,(_req,res)=>res.set('cache-control','no-store').json({ok:true,mode:env.CLIENT_OPS_INTAKE_MODE==='apply'?'apply':'preview',since:env.CLIENT_OPS_INTAKE_SINCE||null,jobs:store.list('incomingJob').slice(-40),operations:store.list('incomingOperation'),qualifications:store.list('incomingQualification').map(q=>({sourceId:q.sourceId,dealId:q.dealId,missing:q.qualification.missing.map(x=>x.kind)}))}));
     app.post('/client-ops/v1/incoming/preview',authorize,async(req,res)=>{
       try{if(!live||!api||!googleRead)throw Error('INCOMING_CONNECTIONS_REQUIRED');const result=await previewIncoming(store,api,googleRead,String(req.body?.sourceId||''),{since:env.CLIENT_OPS_INTAKE_SINCE,ownerId:engine.ownerId});res.set('cache-control','no-store').json({ok:true,result});}
