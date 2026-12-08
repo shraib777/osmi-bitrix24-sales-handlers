@@ -1,5 +1,5 @@
 import {digest} from './engine.mjs';
-import {mailText,sourceText,validateAnalysis} from './analysis.mjs';
+import {mailText,sourceText,validateAnalysis,ANALYSIS_VERSION} from './analysis.mjs';
 import {FIELDS,ENUMS,calculateScoring,calculateScoringInputHash,buildUpdateFields} from '../scoring.mjs';
 
 const fail=code=>Object.assign(Error(code),{code});
@@ -15,6 +15,7 @@ export function currentMailBody(source){
 }
 export function externalMail(source,store){
   if(source.source!=='gmail'||(source.data?.labelIds||[]).includes('SENT'))return null;
+  if((source.data?.payload?.headers||[]).some(h=>['list-unsubscribe','list-id'].includes(h.name?.toLowerCase())||h.name?.toLowerCase()==='precedence'&&/bulk|list/i.test(h.value)))return null;
   const sender=address(header(source,'from'));
   const staff=(store.get('staffDirectory','current')?.users||[]).map(u=>u.email);
   if(!sender||sender===source.accountId||staff.includes(sender)||/@(?:osmi-it\.ru|osmi-ai\.ru|myosminozhka\.ru)$/.test(sender))return null;
@@ -81,6 +82,7 @@ export function planCRMFields(deal,analysis,source,schema){
 export async function previewCRM(store,api,sourceId){
   const source=store.get('sourceInbox',sourceId),analysis=source?.analysisId&&store.get('sourceAnalysis',source.analysisId);
   if(!source||!analysis||analysis.sourceVersion!==source.sourceVersion)throw fail('CRM_ACCEPTED_ANALYSIS_REQUIRED');
+  if(analysis.version!==ANALYSIS_VERSION)return {state:'analysis_refresh_required',sourceId};
   if(!['sales_inquiry','project'].includes(analysis.value.category))return {state:'not_client_work',sourceId};
   const context=await resolveMailDeal(store,api,source);
   if(context.state!=='bound')return {...context,sourceId};
@@ -134,15 +136,15 @@ export async function processCRM(engine,api,{now=Date.now(),limit=2,apply=false}
   let processed=0,changed=0;
   for(const source of rows){
     const previous=engine.store.get('crmJob',source.id);
-    if(previous?.sourceVersion===source.sourceVersion&&(previous.terminal||Date.parse(previous.retryAt)>now))continue;
+    if(previous?.sourceVersion===source.sourceVersion&&previous.analysisId===source.analysisId&&(previous.terminal||Date.parse(previous.retryAt)>now))continue;
     if(processed>=limit)break;processed++;
     try{
       const plan=await previewCRM(engine.store,api,source.id);engine.store.put('crmPreview',source.id,plan);
       const result=apply?await applyCRM(engine,api,plan):{state:'preview_only'};
       if(result.state==='fields_verified')changed++;
       const terminal=['not_client_work','not_external_client_mail','closed_deal_context_only'].includes(plan.state)||['fields_verified','unknown'].includes(result.state);
-      engine.store.put('crmJob',source.id,{sourceId:source.id,sourceVersion:source.sourceVersion,state:result.state==='preview_only'?plan.state:result.state,terminal,retryAt:new Date(now+900000).toISOString()});
-    }catch(error){engine.store.put('crmJob',source.id,{sourceId:source.id,sourceVersion:source.sourceVersion,state:'held',code:error.code||'CRM_CONTEXT_READ_FAILED',retryAt:new Date(now+900000).toISOString()});}
+      engine.store.put('crmJob',source.id,{sourceId:source.id,sourceVersion:source.sourceVersion,analysisId:source.analysisId,state:result.state==='preview_only'?plan.state:result.state,terminal,retryAt:new Date(now+900000).toISOString()});
+    }catch(error){engine.store.put('crmJob',source.id,{sourceId:source.id,sourceVersion:source.sourceVersion,analysisId:source.analysisId,state:'held',code:error.code||'CRM_CONTEXT_READ_FAILED',retryAt:new Date(now+900000).toISOString()});}
   }
   const health={source:'crm-context',state:apply?'evidence_field_sync_active':'preview_only',processed,changed,checkedAt:new Date(now).toISOString()};engine.store.put('sourceHealth',health.source,health);return health;
 }

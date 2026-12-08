@@ -87,6 +87,13 @@ test('server restart does not repeat interrupted paid generations', async t => {
   recoverAnalysis(store);
   assert.equal(store.get('sourceInbox', row.id).holdCode, 'OPENAI_RESULT_UNKNOWN_AFTER_RESTART');
 });
+test('older accepted client-mail classifications refresh under a new version while retaining history',async t=>{
+ const store=await setup(t);store.put('sourceInbox','mail',{id:'mail',source:'gmail',sourceVersion:'v1',state:'analyzed_context_pending',analysisId:'old'});
+ store.put('sourceAnalysis','old',{id:'old',version:'evidence-v2',value:{category:'sales_inquiry'}});
+ recoverAnalysis(store);assert.equal(store.get('sourceInbox','mail').state,'pending_processing');assert.ok(store.get('sourceAnalysis','old'));
+ store.put('sourceInbox','mail',{...store.get('sourceInbox','mail'),state:'analysis_held',holdCode:'OPENAI_RESULT_UNKNOWN'});recoverAnalysis(store);
+ assert.equal(store.get('sourceInbox','mail').state,'analysis_held');
+});
 
 test('quote matching tolerates line wrapping but still rejects altered wording', async () => {
   const model = value => new OpenAIAnalysis({ apiKey: 'secret', fetchImpl: async () => ok(value) });
