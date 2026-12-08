@@ -61,9 +61,8 @@ export async function refreshMeetingIdentities(store, b24, tolk, { salt, now = D
   const keys = new Set();
   // Read only recording metadata; no transcript is loaded.
   for (const source of store.sourceMetadata().filter(s => s.source === 'kontur_tolk')) {
-    const recording = store.tolkNative(source.id)?.recording;
+    const recording = source.recording || store.tolkNative(source.id)?.recording;
     for (const p of attendees(recording)) if (p.tolkUserKey) keys.add(p.tolkUserKey);
-    if (source.acl?.identitySchema !== 2) store.patchSource(source.id, { acl: { ...source.acl, identitySchema: 2, actualParticipants: attendees(recording) } });
   }
   let fetched = 0;
   for (const key of keys) {
@@ -114,7 +113,8 @@ export function splitMeetingMessage(message, max = 16000) {
 export function meetingForUser(store, meeting, userId) {
   const source = store.sourceMetadata(meeting.sourceId);
   if (!source || source.nativeMeetingId !== meeting.id || source.state !== 'native_meeting_ready_context_pending') return false;
-  return (source.acl?.actualParticipants || []).some(p => !p.anonymous && p.tolkUserKey && store.get('meetingIdentity', p.tolkUserKey)?.state === 'matched' && store.get('meetingIdentity', p.tolkUserKey)?.userId === String(userId));
+  const actual = source.recording ? attendees(source.recording) : source.acl?.actualParticipants || [];
+  return actual.some(p => !p.anonymous && p.tolkUserKey && store.get('meetingIdentity', p.tolkUserKey)?.state === 'matched' && store.get('meetingIdentity', p.tolkUserKey)?.userId === String(userId));
 }
 export function planMeetingDeliveries(engine, { since, now = Date.now() } = {}) {
   if (!since || !Number.isFinite(Date.parse(since))) throw fail('MEETING_DELIVERY_START_REQUIRED');
@@ -123,7 +123,8 @@ export function planMeetingDeliveries(engine, { since, now = Date.now() } = {}) 
     if (Date.parse(meeting.occurredAt) < Date.parse(since) || Date.parse(meeting.occurredAt) > now) continue;
     const source = engine.store.sourceMetadata(meeting.sourceId);
     if (source?.nativeMeetingId !== meeting.id) continue;
-    const recipients = new Set((source.acl?.actualParticipants || []).filter(p => !p.anonymous && p.tolkUserKey).map(p => engine.store.get('meetingIdentity', p.tolkUserKey)).filter(p => p?.state === 'matched').map(p => p.userId));
+    const actual = source.recording ? attendees(source.recording) : source.acl?.actualParticipants || [];
+    const recipients = new Set(actual.filter(p => !p.anonymous && p.tolkUserKey).map(p => engine.store.get('meetingIdentity', p.tolkUserKey)).filter(p => p?.state === 'matched').map(p => p.userId));
     for (const recipientId of recipients) {
       const id = 'meeting-auto:' + digest([meeting.sourceId, recipientId]);
       if (engine.store.get('outbox', id)) continue;
