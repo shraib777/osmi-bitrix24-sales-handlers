@@ -2,6 +2,7 @@ import { digest } from './engine.mjs';
 import { reserveCall, settleCall, reconcileLegacyBudget } from './model-budget.mjs';
 import { analysisMailBody } from './mail-text.mjs';
 import {indexMailCopies} from './mail-identity.mjs';
+import {routeTenderNotices} from './tender-notices.mjs';
 
 const fail = code => Object.assign(new Error(code), { code, knownFailure: true });
 export const ANALYSIS_VERSION = 'evidence-v4-current-mail';
@@ -119,6 +120,7 @@ function sourceBatch(store, limit, budgetKey) {
 
 export async function processSources(store, model, { now = Date.now(), limit = 2, dailyTokens = 100_000, lifetimeTokens = 500_000 } = {}) {
   indexMailCopies(store);
+  routeTenderNotices(store);
   if (![dailyTokens, lifetimeTokens].every(x => Number.isSafeInteger(x) && x > 0)) throw fail('MODEL_BUDGET_REQUIRED');
   // Header-proven bulk and authentication messages need no paid model call.
   for(const meta of store.sourceMetadata().filter(s=>s.source==='gmail'&&s.state==='pending_processing'&&s.serializedBytes<2_000_000).slice(-40)){
