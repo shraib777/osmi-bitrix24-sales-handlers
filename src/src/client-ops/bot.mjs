@@ -1,4 +1,5 @@
 import { assignMeetingIdentity } from './meeting-delivery.mjs';
+import { handleScheduling, schedulingError } from './scheduling.mjs';
 
 export function processBotEvent(engine, event, { botId, live = false, googleOAuth = null }) {
   return engine.store.transaction(() => {
@@ -12,9 +13,11 @@ export function processBotEvent(engine, event, { botId, live = false, googleOAut
     }
     const raw = d.command ? `/${String(d.command.command).replace(/^\//, '')} ${d.command.params || ''}` : d.message?.text || '';
     const [command, ...args] = raw.trim().split(/\s+/);
-    let message;
+    let message, keyboard;
     try {
-      if (command === '/connectgoogle') {
+      const scheduling = handleScheduling(engine,{actorId,key,command,args,raw,live});
+      if(scheduling){message=scheduling.message;keyboard=scheduling.keyboard;}
+      else if (command === '/connectgoogle') {
         if (actorId !== engine.ownerId) throw new Error('ONLY_OWNER_CAN_CONNECT_ACCOUNT');
         if (!googleOAuth) throw new Error('GOOGLE_CONFIGURATION_REQUIRED');
         message = `Подключение отдельного аккаунта Google для сервера (ссылка действует 10 минут):\n${googleOAuth.begin(actorId, args[0])}\nДоступ Codex не используется. Отправка клиентам этим действием не включается.`;
@@ -45,12 +48,12 @@ export function processBotEvent(engine, event, { botId, live = false, googleOAut
       } else if (command === '/pending') {
         const actions = engine.store.list('action').filter(a => a.status === 'awaiting_approval' && a.approverId === actorId && engine.valid({ kind: 'notify', purpose: 'approval', actionId: a.id }));
         message = actions.length ? actions.map(a => `${a.params.title || a.params.text}\n/approve ${a.id}`).join('\n\n') : 'Карточек на подтверждение нет.';
-      } else message = 'OSMI: /pending — мои подтверждения. Подтвердить или отклонить можно в карточке. Назначение PM доступно только Михаилу.';
+      } else {message = 'OSMI: «Календарь» — встречи и занятость, /pending — мои подтверждения. Подтвердить или отклонить можно в карточке. Назначение PM доступно только Михаилу.';keyboard=[{TEXT:'Календарь',COMMAND:'calendar',COMMAND_PARAMS:''}];}
     } catch (error) {
       engine.audit('bot.command_rejected', key, { actorId, code: error.message });
-      message = `Команда не выполнена: ${error.message}`;
+      message = error.scheduling ? schedulingError(error) : `Команда не выполнена: ${error.message}`;
     }
-    engine.enqueue(`bot-answer:${key}`, { kind: 'notify', recipientId: actorId, message });
+    engine.enqueue(`bot-answer:${key}`, { kind: 'notify', recipientId: actorId, message, ...(keyboard?{keyboard}:{}) });
     engine.store.put('botReceipt', key, { id: key, processedAt: engine.now() });
   });
 }

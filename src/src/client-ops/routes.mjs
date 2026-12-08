@@ -12,6 +12,7 @@ import { refreshMeetingIdentities, planMeetingDeliveries, pollMeetingBot, transp
 import { GoogleMailSender } from './mail-sender.mjs';
 import { previewCRM, processCRM } from './crm-context.mjs';
 import { collectAvailability, processCalendarRequests } from './availability.mjs';
+import { processScheduling, collectJointAvailability, resolveParticipants } from './scheduling.mjs';
 
 function equal(a, b) { const x = Buffer.from(a || ''), y = Buffer.from(b || ''); return x.length === y.length && timingSafeEqual(x, y); }
 
@@ -68,6 +69,11 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
       try{const account=String(req.body?.account||'').trim().toLowerCase();if(!googleRead||!store.get('googleAccount',account))throw Error('GOOGLE_ACCOUNT_NOT_CONNECTED');const result=await collectAvailability(googleRead,account,calendar);res.set('cache-control','no-store').json({ok:true,result});}
       catch(error){res.status(400).json({ok:false,code:/^[A-Z_]+$/.test(error.message)?error.message:'CALENDAR_READ_FAILED'});}
     });
+    app.post('/client-ops/v1/google/joint-availability',authorize,async(req,res)=>{
+      try{if(!googleRead)throw Error('GOOGLE_ACCOUNT_NOT_CONNECTED');const people=resolveParticipants(engine,engine.ownerId,String(req.body?.participants||'только я')),account=people[0].email;const result=await collectJointAvailability(googleRead,account,people,calendar);res.set('cache-control','no-store').json({ok:true,result,people});}
+      catch(error){res.status(400).json({ok:false,code:/^[A-Z_]+$/.test(error.message)?error.message:'CALENDAR_READ_FAILED',unavailable:error.calendarIds});}
+    });
+    app.get('/client-ops/v1/calendar/jobs',authorize,(_req,res)=>res.set('cache-control','no-store').json({ok:true,jobs:store.list('calendarJob').slice(-30),drafts:store.list('bookingDraft').slice(-15)}));
     app.post('/client-ops/v1/google/sender/probe', authorize, async (req, res) => {
       try {
         if (!googleOAuth || !googleRead) throw new Error('GOOGLE_CONFIGURATION_REQUIRED');
@@ -127,6 +133,7 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
         }
         engine.tick();
         if(live&&googleRead)await processCalendarRequests(engine,googleRead);
+        if(live&&googleRead)await processScheduling(engine,googleRead,tolkRead);
         if (live) await drainOutbox(engine, effect => effect.kind?.startsWith('meeting.') ? (meetingApi && tolkRead ? transportMeeting(store, meetingApi, tolkRead, effect, { salt: env.CLIENT_OPS_TOKEN_ENCRYPTION_KEY }) : Promise.reject(Object.assign(Error('MEETING_ADAPTER_NOT_CONNECTED'), { knownFailure: true, code: 'MEETING_ADAPTER_NOT_CONNECTED' }))) : api.transport(effect));
         if (live && googleRead) for (const account of store.list('googleAccount')) {
           const last = store.get('sourceHealth', 'gmail:' + account.id);

@@ -106,9 +106,29 @@ export class GoogleReadAPI {
     const q = new URLSearchParams({ timeMin, timeMax, singleEvents: 'true', maxResults: '250', orderBy: 'startTime' }); if (pageToken) q.set('pageToken', pageToken);
     return this.get(account, `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?${q}`);
   }
-  async freebusy(account,timeMin,timeMax){
-    const response=await this.fetch('https://www.googleapis.com/calendar/v3/freeBusy',{method:'POST',redirect:'error',headers:{authorization:`Bearer ${await this.oauth.accessToken(account)}`,'content-type':'application/json'},body:JSON.stringify({timeMin,timeMax,timeZone:'Europe/Moscow',items:[{id:'primary'}]}),signal:AbortSignal.timeout(20000)});
+  async freebusy(account,timeMin,timeMax,calendarIds=['primary']){
+    if(!Array.isArray(calendarIds)||!calendarIds.length||calendarIds.length>50||calendarIds.some(id=>typeof id!=='string'||id.length>254||!id))throw fail('CALENDAR_IDS_REQUIRED');
+    const response=await this.fetch('https://www.googleapis.com/calendar/v3/freeBusy',{method:'POST',redirect:'error',headers:{authorization:`Bearer ${await this.oauth.accessToken(account)}`,'content-type':'application/json'},body:JSON.stringify({timeMin,timeMax,timeZone:'Europe/Moscow',items:[...new Set(calendarIds)].map(id=>({id}))}),signal:AbortSignal.timeout(20000)});
     if(!response.ok)throw fail(response.status===401||response.status===403?'GOOGLE_ACCESS_REQUIRED':'GOOGLE_READ_FAILED');return response.json();
+  }
+  async calendarEvent(account,eventId){
+    if(!/^[a-v0-9]{5,1024}$/.test(eventId))throw fail('CALENDAR_EVENT_ID_INVALID');
+    const response=await this.fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${eventId}`,{redirect:'error',headers:{authorization:`Bearer ${await this.oauth.accessToken(account)}`},signal:AbortSignal.timeout(20000)});
+    if(response.status===404)return null;
+    if(response.status===410)return {id:eventId,status:'cancelled'};
+    if(!response.ok)throw fail('CALENDAR_EVENT_READ_FAILED');return response.json();
+  }
+  async createCalendarEvent(account,event){
+    if(!/^[a-f0-9]{64}$/.test(event.id)||!event.extendedProperties?.private?.osmiBookingId)throw fail('CALENDAR_BOOKING_RECEIPT_REQUIRED');
+    const response=await this.fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=all',{method:'POST',redirect:'error',headers:{authorization:`Bearer ${await this.oauth.accessToken(account)}`,'content-type':'application/json'},body:JSON.stringify(event),signal:AbortSignal.timeout(20000)});
+    if(!response.ok){if(response.status>=400&&response.status<500&&![408,409,429].includes(response.status))throw fail('CALENDAR_CREATE_REJECTED');throw Error('CALENDAR_CREATE_OUTCOME_UNKNOWN');}return response.json();
+  }
+  async removeCalendarEvent(account,eventId,etag){
+    if(!/^[a-f0-9]{64}$/.test(eventId))throw fail('CALENDAR_BOOKING_RECEIPT_REQUIRED');
+    if(typeof etag!=='string'||!/^"[^"\r\n]{1,250}"$/.test(etag))throw fail('CALENDAR_EVENT_VERSION_REQUIRED');
+    const response=await this.fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${eventId}?sendUpdates=all`,{method:'DELETE',redirect:'error',headers:{authorization:`Bearer ${await this.oauth.accessToken(account)}`,'If-Match':etag},signal:AbortSignal.timeout(20000)});
+    if([404,410].includes(response.status))return;
+    if(!response.ok){if(response.status>=400&&response.status<500&&![408,429].includes(response.status))throw fail('CALENDAR_CANCEL_REJECTED');throw Error('CALENDAR_CANCEL_OUTCOME_UNKNOWN');}
   }
   file(account, fileId) { return this.get(account, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,modifiedTime,version,webViewLink,capabilities(canDownload)&supportsAllDrives=true`); }
 }
