@@ -24,6 +24,7 @@ export async function openStore(filename) {
     list(kind) { return all.all(kind).map(row => JSON.parse(row.value)); },
     count(kind) { return count.get(kind).total; },
     sourceMetadata(id) { return id === undefined ? [...sourceCache.values()].map(v => structuredClone(v)) : structuredClone(sourceCache.get(String(id)) || null); },
+    sourcePayloadBytes() { let bytes = 0; for (const meta of sourceCache.values()) bytes += meta.serializedBytes || 0; return bytes; },
     patchSource(id, changes) {
       patchSource.run(JSON.stringify(changes), String(id));
       const old = sourceCache.get(String(id));
