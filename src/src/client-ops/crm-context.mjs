@@ -1,6 +1,9 @@
 import {digest} from './engine.mjs';
 import {sourceText,validateAnalysis,ANALYSIS_VERSION} from './analysis.mjs';
 import {FIELDS,ENUMS,calculateScoring,calculateScoringInputHash,buildUpdateFields} from '../scoring.mjs';
+import {currentBody,preferredBody,bindingText} from './mail-text.mjs';
+import {confirmedMeeting,NEXT_ACTION} from './mail-confirmation.mjs';
+import {indexMailCopies} from './mail-identity.mjs';
 
 const fail=code=>Object.assign(Error(code),{code});
 const positive=value=>/^[1-9]\d*$/.test(String(value));
@@ -17,11 +20,10 @@ function preferredMail(payload){
   const parts=(payload.parts||[]).map(preferredMail).filter(Boolean);return parts.find(p=>p.plain)||parts[0]||null;
 }
 export function currentMailBody(source){
-  // Quoted history is context, never a new assertion by the current author.
-  const body=preferredMail(source.data?.payload);if(!body?.plain)return '';
-  return body.text.split(/\n(?:\s*>|On .+wrote:|.+написал\(а\):|_{5,}|-{3,}\s*(?:Original|Forwarded|Пересылаемое|Исходное))/i)[0].trim();
+  return currentBody(source);
 }
 export function externalMail(source,store){
+  if(source.duplicateOf)return null;
   if(source.source!=='gmail'||(source.data?.labelIds||[]).includes('SENT'))return null;
   if((source.data?.payload?.headers||[]).some(h=>['list-unsubscribe','list-id'].includes(h.name?.toLowerCase())||h.name?.toLowerCase()==='precedence'&&/bulk|list/i.test(h.value)))return null;
   const sender=address(header(source,'from'));
@@ -38,10 +40,13 @@ export async function resolveMailDeal(store,api,source){
     const rows=await api.call('crm.activity.list',{filter:{TYPE_ID:4,'=SUBJECT':mail.subject,'>=CREATED':new Date(Date.parse(mail.occurredAt)-86400000).toISOString(),'<=CREATED':new Date(Date.parse(mail.occurredAt)+7*86400000).toISOString(),'>ID':last},order:{ID:'ASC'},select:['ID','OWNER_TYPE_ID','OWNER_ID','SUBJECT','DESCRIPTION','SETTINGS','DIRECTION'],start:-1});
     if(!Array.isArray(rows))throw fail('CRM_ACTIVITY_FORMAT_INVALID');
     for(const row of rows){
-      if(String(row.DIRECTION)!=='1'||address(row.SETTINGS?.EMAIL_META?.from)!==mail.sender||norm(row.SUBJECT)!==norm(mail.subject)||plainActivity(row.DESCRIPTION)!==plainActivity(mail.body))continue;
+      const fullMatch=plainActivity(row.DESCRIPTION)===plainActivity(mail.body);
+      const current=bindingText(preferredBody(source.data?.payload)?.text||'');
+      const prefixMatch=current.length>=40&&current===bindingText(row.DESCRIPTION,{html:true});
+      if(String(row.DIRECTION)!=='1'||address(row.SETTINGS?.EMAIL_META?.from)!==mail.sender||norm(row.SUBJECT)!==norm(mail.subject)||!fullMatch&&!prefixMatch)continue;
       const bindings=await api.call('crm.activity.binding.list',{activityId:row.ID});
       if(!Array.isArray(bindings))throw fail('CRM_BINDINGS_FORMAT_INVALID');
-      for(const binding of bindings)if(String(binding.OWNER_TYPE_ID)==='2'&&positive(binding.OWNER_ID))matches.push({dealId:String(binding.OWNER_ID),activityId:String(row.ID)});
+      for(const binding of bindings)if(String(binding.entityTypeId)==='2'&&positive(binding.entityId))matches.push({dealId:String(binding.entityId),activityId:String(row.ID)});
     }
     if(rows.length<50)break;
     const next=Math.max(...rows.map(r=>Number(r.ID)));if(!Number.isSafeInteger(next)||next<=last||page===3)return {state:'activity_scan_incomplete'};last=next;
@@ -100,11 +105,23 @@ export async function previewCRM(store,api,sourceId){
   const changes=Object.entries(plan.fields).map(([field,value])=>({field,label:schema[field]?.formLabel?.trim()||schema[field]?.title||field,before:label(field,before[field]),after:label(field,value)}));
   return {state:context.deal.CLOSED==='Y'?'closed_deal_context_only':'preview',sourceId,sourceVersion:source.sourceVersion,analysisId:analysis.id,dealId:context.deal.ID,responsibleId:context.deal.ASSIGNED_BY_ID,companyId:context.deal.COMPANY_ID,contactId:context.deal.CONTACT_ID,activityIds:context.activityIds,before,...plan,changes,sourceRef:source.sourceRef,planId:digest([source.id,source.sourceVersion,context.deal.ID,before,plan.fields])};
 }
+export async function previewConfirmedMail(store,api,sourceId,{now=Date.now()}={}){
+  const source=store.get('sourceInbox',sourceId),confirmation=source&&confirmedMeeting(source);
+  if(!confirmation||!externalMail(source,store))return {state:'not_meeting_confirmation',sourceId};
+  const context=await resolveMailDeal(store,api,source);if(context.state!=='bound')return {...context,sourceId};
+  const deal=context.deal;if(deal.CLOSED==='Y')return {state:'closed_deal_context_only',sourceId};
+  if(Date.parse(confirmation.start)<=now)return {state:'past_meeting_context_only',sourceId};
+  const current=deal[NEXT_ACTION]||'',prior=store.get('crmFieldEvidence',`${deal.ID}:${NEXT_ACTION}`),at=Number(source.data.internalDate);
+  if(current&&(!prior||prior.value!==current||at<=prior.occurredAt))return {state:'next_action_preserved',sourceId};
+  const schema=await api.call('crm.deal.fields',{});if(schema[NEXT_ACTION]?.type!=='string'||schema[NEXT_ACTION]?.isReadOnly)throw fail('CRM_NEXT_ACTION_SCHEMA_CHANGED');
+  const fields=current===confirmation.value?{}:{[NEXT_ACTION]:confirmation.value},before={[NEXT_ACTION]:current};
+  return {kind:'mail_confirmation',state:'preview',sourceId,sourceVersion:source.sourceVersion,dealId:deal.ID,responsibleId:deal.ASSIGNED_BY_ID,companyId:deal.COMPANY_ID,contactId:deal.CONTACT_ID,before,fields,facts:[{kind:'meeting_confirmation',quote:confirmation.quote}],held:[],changes:Object.keys(fields).map(field=>({field,label:'Следующее действие',before:current||'не заполнено',after:fields[field]})),sourceRef:source.sourceRef,occurredAt:at,planId:digest(['mail_confirmation',source.id,source.sourceVersion,deal.ID,before,fields])};
+}
 
 export async function appendCRMComment(store,api,plan){
   const prior=store.get('crmComment',plan.planId);if(prior)return prior;
   const safe=value=>String(value).replace(/\[/g,'［').replace(/\]/g,'］');
-  const comment=`OSMI: обновление по письму клиента\n${plan.changes.map(c=>`${c.label}: ${c.before} → ${c.after}`).join('\n')}\n\nОснование:\n${plan.facts.filter(f=>['need','budget_client'].includes(f.kind)).map(f=>'«'+safe(f.quote)+'»').join('\n')}\n${plan.sourceRef}\nOSMI:${plan.planId}`;
+  const comment=`OSMI: обновление по письму клиента\n${plan.changes.map(c=>`${c.label}: ${c.before} → ${c.after}`).join('\n')}\n\nОснование:\n${plan.facts.filter(f=>['need','budget_client','meeting_confirmation'].includes(f.kind)).map(f=>'«'+safe(f.quote)+'»').join('\n')}\n${plan.sourceRef}\nOSMI:${plan.planId}`;
   const operation={id:plan.planId,state:'writing',dealId:plan.dealId};store.put('crmComment',plan.planId,operation);
   try{
     const id=await api.call('crm.timeline.comment.add',{fields:{ENTITY_ID:plan.dealId,ENTITY_TYPE:'deal',COMMENT:comment}});
@@ -120,7 +137,7 @@ export async function applyCRM(engine,api,plan){
   if(plan.state!=='preview'||!Object.keys(plan.fields).length)return {state:'no_changes'};
   const id=plan.planId,prior=store.get('crmUpdate',id);
   if(prior){if(prior.state==='fields_verified')await appendCRMComment(store,api,plan);return prior;}
-  const fresh=await previewCRM(store,api,plan.sourceId);
+  const fresh=await (plan.kind==='mail_confirmation'?previewConfirmedMail:previewCRM)(store,api,plan.sourceId,{now:Date.parse(engine.now())});
   if(fresh.planId!==id||fresh.state!=='preview')return {state:'stale_plan'};
   const operation={id,state:'writing',sourceId:plan.sourceId,sourceVersion:plan.sourceVersion,dealId:plan.dealId,responsibleId:plan.responsibleId,before:plan.before,fields:plan.fields,sourceRef:plan.sourceRef,at:engine.now()};
   store.transaction(()=>{store.put('crmPlan',id,plan);store.put('crmUpdate',id,operation);});
@@ -130,6 +147,7 @@ export async function applyCRM(engine,api,plan){
     if(String(after.ID)!==String(plan.dealId)||Object.entries(plan.fields).some(([k,v])=>String(after[k]??'')!==String(v)))throw fail('CRM_RESULT_UNCONFIRMED');
     const done={...operation,state:'fields_verified',verifiedAt:engine.now()};store.transaction(()=>{
       store.put('crmUpdate',id,done);
+      if(plan.kind==='mail_confirmation')for(const [field,value]of Object.entries(plan.fields))store.put('crmFieldEvidence',`${plan.dealId}:${field}`,{field,dealId:plan.dealId,value,occurredAt:plan.occurredAt,sourceId:plan.sourceId,planId:id});
       engine.audit('crm.fields_updated',id,{dealId:plan.dealId,before:plan.before,after:plan.fields,sourceRef:plan.sourceRef});
       engine.enqueue('crm-report:'+id,{kind:'notify',recipientId:String(after.ASSIGNED_BY_ID),message:`Обновил сделку №${plan.dealId}:\n${plan.changes.filter(c=>c.field!==FIELDS.inputHash).map(c=>`${c.label}: ${c.before} → ${c.after}`).join('\n')}\nОснование: письмо клиента.\n${plan.sourceRef}`});
     });
@@ -139,9 +157,21 @@ export async function applyCRM(engine,api,plan){
 }
 
 export async function processCRM(engine,api,{now=Date.now(),limit=2,apply=false}={}){
+  indexMailCopies(engine.store);
   if(apply)for(const done of engine.store.list('crmUpdate').filter(x=>x.state==='fields_verified'&&!engine.store.get('crmComment',x.id)).slice(0,limit)){const plan=engine.store.get('crmPlan',done.id);if(plan)await appendCRMComment(engine.store,api,plan);}
   const rows=engine.store.sourceMetadata().filter(s=>s.source==='gmail'&&s.analysisId&&s.state==='analyzed_context_pending').slice().sort((a,b)=>String(b.observedAt).localeCompare(String(a.observedAt)));
   let processed=0,changed=0;
+  const confirmations=engine.store.sourceMetadata().filter(s=>s.source==='gmail'&&Date.parse(s.observedAt)>=now-7*86400000).sort((a,b)=>String(b.observedAt).localeCompare(String(a.observedAt)));
+  for(const meta of confirmations){
+    if(processed>=limit)break;const source=engine.store.get('sourceInbox',meta.id);
+    if(!confirmedMeeting(source)||!externalMail(source,engine.store))continue;
+    const previous=engine.store.get('crmConfirmationJob',source.id);if(previous?.sourceVersion===source.sourceVersion&&(previous.terminal||Date.parse(previous.retryAt)>now))continue;
+    processed++;
+    try{const plan=await previewConfirmedMail(engine.store,api,source.id,{now});engine.store.put('crmPreview',source.id,plan);const result=apply?await applyCRM(engine,api,plan):{state:'preview_only'};
+      if(result.state==='fields_verified')changed++;
+      engine.store.put('crmConfirmationJob',source.id,{sourceId:source.id,sourceVersion:source.sourceVersion,state:result.state==='preview_only'?plan.state:result.state,terminal:['fields_verified','unknown'].includes(result.state)||['closed_deal_context_only','past_meeting_context_only','next_action_preserved'].includes(plan.state),retryAt:new Date(now+900000).toISOString()});
+    }catch(error){engine.store.put('crmConfirmationJob',source.id,{sourceId:source.id,sourceVersion:source.sourceVersion,state:'held',code:error.code||'CRM_CONFIRMATION_FAILED',retryAt:new Date(now+900000).toISOString()});}
+  }
   for(const source of rows){
     const previous=engine.store.get('crmJob',source.id);
     if(previous?.sourceVersion===source.sourceVersion&&previous.analysisId===source.analysisId&&(previous.terminal||Date.parse(previous.retryAt)>now))continue;

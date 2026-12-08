@@ -1,13 +1,14 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {openStore} from '../../src/src/client-ops/store.mjs';import {OperationsEngine} from '../../src/src/client-ops/engine.mjs';import {WorkingCalendar} from '../../src/src/client-ops/calendar.mjs';
-import {KEY_REQUEST,planCRMFields,resolveMailDeal,previewCRM,applyCRM} from '../../src/src/client-ops/crm-context.mjs';import {FIELDS,ENUMS} from '../../src/src/scoring.mjs';
+import {ANALYSIS_VERSION} from '../../src/src/client-ops/analysis.mjs';
+import {KEY_REQUEST,planCRMFields,resolveMailDeal,previewCRM,applyCRM,previewConfirmedMail} from '../../src/src/client-ops/crm-context.mjs';import {FIELDS,ENUMS} from '../../src/src/scoring.mjs';
 const text='Нужно внедрить агента для обработки заявок клиентов. На проект выделено 5 млн рублей.';
 const source=(body=text)=>({id:'account:message',source:'gmail',accountId:'manager@osmi-it.ru',sourceId:'message',sourceVersion:'1',threadId:'thread',sourceRef:'https://mail.google.com/#all/message',state:'analyzed_context_pending',analysisId:'a',data:{internalDate:String(Date.parse('2026-12-08T10:00:00Z')),labelIds:['INBOX'],payload:{mimeType:'text/plain',headers:[{name:'From',value:'Client <client@example.org>'},{name:'Subject',value:'Новая задача'}],body:{data:Buffer.from(body).toString('base64url')}}}});
-const analysis=(facts=[{kind:'need',value:'Агент заявок',quote:'Нужно внедрить агента для обработки заявок клиентов.'},{kind:'budget_client',value:'5 млн рублей',quote:'На проект выделено 5 млн рублей.'}])=>({id:'a',sourceVersion:'1',version:'evidence-v3',value:{category:'sales_inquiry',summary:'Запрос клиента',facts,commitments:[],openQuestions:[],requiresContext:false}});
+const analysis=(facts=[{kind:'need',value:'Агент заявок',quote:'Нужно внедрить агента для обработки заявок клиентов.'},{kind:'budget_client',value:'5 млн рублей',quote:'На проект выделено 5 млн рублей.'}])=>({id:'a',sourceVersion:'1',version:ANALYSIS_VERSION,value:{category:'sales_inquiry',summary:'Запрос клиента',facts,commitments:[],openQuestions:[],requiresContext:false}});
 const schema=()=>({[KEY_REQUEST]:{type:'string',formLabel:'Ключевой запрос'},[FIELDS.budget]:{type:'enumeration',items:[{ID:'2321',VALUE:'От 3 млн ₽'},{ID:'2323',VALUE:'Ниже 3 млн ₽'},{ID:'2325',VALUE:'Неизвестен'}]},[FIELDS.recommendation]:{type:'enumeration',items:[{ID:'2343'},{ID:'2345'},{ID:'2347'}]},[FIELDS.reason]:{type:'string'},[FIELDS.inputHash]:{type:'string'}});
 const deal=()=>({ID:'7',CLOSED:'N',COMPANY_ID:'2',CONTACT_ID:'3',ASSIGNED_BY_ID:'9',STAGE_ID:'NEW',OPPORTUNITY:'9000000',[FIELDS.budget]:ENUMS.budget.unknown,[FIELDS.decision]:ENUMS.decision.take});
 const fixture=async t=>{const store=await openStore(':memory:');t.after(()=>store.close());store.put('sourceInbox',source().id,source());store.put('sourceAnalysis','a',analysis());let current=deal(),updates=0,comments=0;const calls=[];
- const api={call:async(method,p)=>{calls.push({method,p});switch(method){case'crm.activity.list':return[{ID:'5',DIRECTION:'1',SUBJECT:'Новая задача',DESCRIPTION:text,SETTINGS:{EMAIL_META:{from:'client@example.org'}}}];case'crm.activity.binding.list':return[{OWNER_TYPE_ID:2,OWNER_ID:7}];case'crm.duplicate.findbycomm':return{CONTACT:[3]};case'crm.deal.get':return structuredClone(current);case'crm.deal.fields':return schema();case'crm.deal.update':updates++;Object.assign(current,p.fields);return true;case'crm.timeline.comment.add':comments++;api.comment=p.fields;return 99;case'crm.timeline.comment.get':return{ID:'99',...api.comment};default:throw Error(method);}}};
+ const api={call:async(method,p)=>{calls.push({method,p});switch(method){case'crm.activity.list':return[{ID:'5',DIRECTION:'1',SUBJECT:'Новая задача',DESCRIPTION:text,SETTINGS:{EMAIL_META:{from:'client@example.org'}}}];case'crm.activity.binding.list':return[{entityTypeId:2,entityId:7}];case'crm.duplicate.findbycomm':return{CONTACT:[3]};case'crm.deal.get':return structuredClone(current);case'crm.deal.fields':return schema();case'crm.deal.update':updates++;Object.assign(current,p.fields);return true;case'crm.timeline.comment.add':comments++;api.comment=p.fields;return 99;case'crm.timeline.comment.get':return{ID:'99',...api.comment};default:throw Error(method);}}};
  const engine=new OperationsEngine(store,{ownerId:'1',calendar:new WorkingCalendar({timeZone:'Europe/Moscow',startHour:10,endHour:18})});return{store,api,engine,calls,get current(){return current;},set current(v){current=v;},counts:()=>({updates,comments})};};
 test('budget and key request project into existing fields without changing money, stage or manager decision',()=>{
  const before=deal(),out=planCRMFields(before,analysis(),source(),schema());
@@ -20,7 +21,7 @@ test('quoted history, pricing anchors, pilot budgets and unsupported evidence ne
   const out=planCRMFields(deal(),analysis([{kind:'budget_client',value:'5 млн',quote}]),source(quote),schema());assert.equal(out.fields[FIELDS.budget],undefined);
  }
  const quoted='Спасибо.\nOn Monday wrote:\nНа проект выделено 5 млн рублей.';
- assert.equal(planCRMFields(deal(),analysis([{kind:'budget_client',value:'5 млн',quote:'На проект выделено 5 млн рублей.'}]),source(quoted),schema()).fields[FIELDS.budget],undefined);
+ assert.throws(()=>planCRMFields(deal(),analysis([{kind:'budget_client',value:'5 млн',quote:'На проект выделено 5 млн рублей.'}]),source(quoted),schema()),/EVIDENCE_INVALID/);
  assert.throws(()=>planCRMFields(deal(),analysis([{kind:'budget_client',value:'5 млн',quote:'Бюджет клиента 5 млн'}]),source(),schema()),/EVIDENCE_INVALID/);
 });
 test('conflicting existing budget is held and a changed scoring schema stops writes',()=>{
@@ -33,7 +34,7 @@ test('exact email resolves existing CRM binding; subject or company similarity a
  assert.equal((await resolveMailDeal(f.store,api,source())).state,'awaiting_crm_email_binding');
 });
 test('an activity linked to multiple deals remains unresolved; sent and internal messages are excluded',async t=>{
- const f=await fixture(t),original=f.api.call;f.api.call=async(m,p)=>m==='crm.activity.binding.list'?[{OWNER_TYPE_ID:2,OWNER_ID:7},{OWNER_TYPE_ID:2,OWNER_ID:8}]:original(m,p);
+ const f=await fixture(t),original=f.api.call;f.api.call=async(m,p)=>m==='crm.activity.binding.list'?[{entityTypeId:2,entityId:7},{entityTypeId:2,entityId:8}]:original(m,p);
  assert.equal((await resolveMailDeal(f.store,f.api,source())).state,'multiple_bound_deals');
  const sent=source();sent.data.labelIds=['SENT'];assert.equal((await resolveMailDeal(f.store,f.api,sent)).state,'not_external_client_mail');
 });
@@ -70,4 +71,13 @@ test('alternative MIME bodies are compared once; attachments and HTML-only autho
  assert.equal((await resolveMailDeal(f.store,f.api,s)).dealId,'7');
  const html=source();html.data.payload.mimeType='text/html';html.data.payload.body.data=Buffer.from('<div>'+text+'</div>').toString('base64url');
  assert.equal(Object.keys(planCRMFields(deal(),analysis(),html,schema()).fields).length,0);
+});
+
+test('client meeting confirmation updates only the empty next action, once, with citation and owner report',async t=>{
+ const f=await fixture(t),s=source('Да хорошо , пятница 11 декабря в 12.00 по Екб.'),subject='Материалы и онлайн-встреча';s.data.payload.headers[1].value=subject;delete s.analysisId;f.store.put('sourceInbox',s.id,s);
+ f.engine.now=()=> '2026-12-08T10:00:00Z';const original=f.api.call;
+ f.api.call=async(m,p)=>m==='crm.activity.list'?[{ID:'5',DIRECTION:'1',SUBJECT:subject,DESCRIPTION:'Да хорошо , пятница 11 декабря в 12.00 по Екб.',SETTINGS:{EMAIL_META:{from:'client@example.org'}}}]:m==='crm.deal.fields'?{'UF_CRM_SC_NEXT':{type:'string'}}:original(m,p);
+ const plan=await previewConfirmedMail(f.store,f.api,s.id,{now:Date.parse(f.engine.now())});assert.equal(plan.state,'preview');assert.deepEqual(Object.keys(plan.fields),['UF_CRM_SC_NEXT']);assert.match(plan.fields.UF_CRM_SC_NEXT,/10:00 МСК/);
+ assert.equal((await applyCRM(f.engine,f.api,plan)).state,'fields_verified');await applyCRM(f.engine,f.api,plan);assert.deepEqual(f.counts(),{updates:1,comments:1});assert.match(f.api.comment.COMMENT,/Да хорошо/);assert.equal(f.store.list('outbox')[0].recipientId,'9');assert.equal(f.current.STAGE_ID,'NEW');assert.equal(f.current[FIELDS.budget],ENUMS.budget.unknown);
+ f.current={...f.current,UF_CRM_SC_NEXT:'Менеджер сам назначил следующее действие'};assert.equal((await previewConfirmedMail(f.store,f.api,s.id,{now:Date.parse(f.engine.now())})).state,'next_action_preserved');
 });

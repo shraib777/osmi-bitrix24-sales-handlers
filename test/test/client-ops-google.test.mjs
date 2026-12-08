@@ -103,3 +103,5 @@ test('calendar and Drive verification stay independent and never return document
   assert.deepEqual(result, { calendar: { state: 'read_verified', sampleCount: 1 }, drive: { state: 'error', code: 'GOOGLE_ACCESS_REQUIRED' } });
   assert.equal(JSON.stringify(result).includes('private'), false);
 });
+
+test('shared mailbox OAuth requests mail only and cannot displace the personal calendar',async t=>{const {store,vault}=await setup();t.after(()=>store.close());const oauth=new GoogleOAuth({store,vault,ownerId:'1',clientId:'client',clientSecret:'secret',callbackUrl:'https://osmi.example/callback',allowedEmails:['info@example.org'],mailboxEmails:['info@example.org']});const url=new URL(oauth.begin('1','info@example.org'));assert.equal(url.searchParams.get('scope').includes('calendar'),false);assert.equal(url.searchParams.get('scope').includes('drive'),false);assert.equal(url.searchParams.get('scope').includes('gmail.send'),true);});

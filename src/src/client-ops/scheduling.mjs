@@ -12,7 +12,7 @@ export const CALENDAR_COMMANDS=['calendar','calpeople','calview','caljoint','mee
 const menu=()=>({message:'Календарь и встречи. Можно посмотреть занятость коллег, найти общее время или назначить встречу с приглашением в Google и ссылкой Толка.\nЧужие календари показываю только как занято / свободно.',keyboard:[button('Назначить встречу','meet'),button('Общие окна','caljoint'),button('Занятость','calview'),button('Мои встречи','mymeetings'),button('Сотрудники','calpeople')]});
 export function schedulingAccount(engine,actorId){
   // The legacy connection belongs to the owner. Never lend its permissions to another bot user.
-  const accounts=engine.store.list('googleAccount').filter(a=>a.actorId?String(a.actorId)===String(actorId):String(actorId)===engine.ownerId);
+  const accounts=engine.store.list('googleAccount').filter(a=>a.calendarEnabled!==false&&(a.actorId?String(a.actorId)===String(actorId):String(actorId)===engine.ownerId));
   if(accounts.length!==1)throw Error('CALENDAR_ACCOUNT_MAPPING_REQUIRED');return accounts[0].id;
 }
 function staff(engine){
