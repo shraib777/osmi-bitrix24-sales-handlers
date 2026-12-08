@@ -1,3 +1,5 @@
+import { assignMeetingIdentity } from './meeting-delivery.mjs';
+
 export function processBotEvent(engine, event, { botId, live = false, googleOAuth = null }) {
   return engine.store.transaction(() => {
     const key = String(event.eventId);
@@ -20,6 +22,10 @@ export function processBotEvent(engine, event, { botId, live = false, googleOAut
         if (actorId !== engine.ownerId) throw new Error('ONLY_OWNER_CAN_VIEW_SYSTEM_STATUS');
         const accounts = engine.store.list('googleAccount');
         message = `Рабочий бот: подключён.\nGoogle: ${accounts.length} подключённых аккаунтов.\nЗаписей источников, ожидающих обработки: ${engine.store.sourceMetadata().filter(x => x.state === 'pending_processing').length}.\nГотовых пересказов/протоколов из Толка: ${engine.store.count('nativeMeeting')}.\nИсточников разобрано OpenAI: ${engine.store.count('sourceAnalysis')}.\nСостояние источников:\n${engine.store.list('sourceHealth').map(x => `${x.source}: ${x.state}`).join('\n') || 'Непрерывные источники пока не подключены.'}\nАнализ сохраняет факты с цитатами; применение этих результатов к CRM и отправка клиентам ещё не включены.\nРПА для контроля сроков не используется.`;
+      } else if (command === '/identity') {
+        if (args.length !== 2 || !/^[a-zA-Z0-9-]{1,100}$/.test(args[0]) || !/^[1-9]\d*$/.test(args[1])) throw new Error('FORMAT_IDENTITY_TOLK_KEY_B24_USER');
+        assignMeetingIdentity(engine, args[0], args[1], actorId);
+        message = `Соответствие аккаунтов подтверждено для сотрудника Б24 ${args[1]}. Итоги доступны ему только по встречам, в которых он участвовал.`;
       } else if (command === '/pm') {
         if (args.length !== 3 || !args.every(x => /^[1-9]\d*$/.test(x))) throw new Error('FORMAT_PM_PROJECT_USER_HEAD');
         engine.assignPM({ projectId: args[0], pmId: args[1], headId: args[2], actorId });

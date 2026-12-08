@@ -22,6 +22,8 @@ export class TolkReadAPI {
     return this.read('/api/Domain/recordings/v2?' + query);
   }
   artifacts(key) { return this.read(`/api/recordings/v2/${encodeURIComponent(key)}/summary`); }
+  user(key) { return this.read(`/api/Users/${encodeURIComponent(key)}`); }
+  participants(key, skip = 0) { return this.read(`/api/Domain/recordings/${encodeURIComponent(key)}/participants?top=100&skip=${skip}`); }
 }
 
 export async function collectTolk(store, api, { now = Date.now() } = {}) {

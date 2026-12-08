@@ -8,6 +8,7 @@ import { TokenVault, GoogleOAuth, GoogleReadAPI, collectGoogleMail, probeGoogleS
 import { TolkReadAPI, collectTolk, collectDocumentChannel } from './sources.mjs';
 import { OpenAIAnalysis, processSources, recoverAnalysis } from './analysis.mjs';
 import { materializeNativeMeetings } from './tolk-native.mjs';
+import { refreshMeetingIdentities, planMeetingDeliveries, pollMeetingBot, transportMeeting } from './meeting-delivery.mjs';
 
 function equal(a, b) { const x = Buffer.from(a || ''), y = Buffer.from(b || ''); return x.length === y.length && timingSafeEqual(x, y); }
 
@@ -27,6 +28,7 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
     const engine = new OperationsEngine(store, { ownerId: env.CLIENT_OPS_OWNER_ID, calendar, now });
     const live = env.CLIENT_OPS_MODE === 'live';
     const api = injectedApi || (live ? new OpsBitrixAPI({ webhookUrl: env.CLIENT_OPS_WEBHOOK_URL, botId: env.CLIENT_OPS_BOT_ID, botToken: env.CLIENT_OPS_BOT_TOKEN }) : null);
+    const meetingApi = live && env.CLIENT_OPS_MEETING_BOT_ID && env.CLIENT_OPS_MEETING_BOT_TOKEN ? new OpsBitrixAPI({ webhookUrl: env.CLIENT_OPS_WEBHOOK_URL, botId: env.CLIENT_OPS_MEETING_BOT_ID, botToken: env.CLIENT_OPS_MEETING_BOT_TOKEN }) : null;
     let googleOAuth = null, googleRead = null;
     if (env.CLIENT_OPS_GOOGLE_CLIENT_ID && env.CLIENT_OPS_GOOGLE_CLIENT_SECRET) {
       const vault = new TokenVault(store, env.CLIENT_OPS_TOKEN_ENCRYPTION_KEY);
@@ -43,7 +45,7 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
     };
     app.get('/client-ops/health', (_req, res) => res.json({ ok: true, mode: env.CLIENT_OPS_MODE, liveConnected: Boolean(live && api) }));
     app.get('/client-ops/v1/status', authorize, (_req, res) => {
-      res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.sourceMetadata().reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, nativeMeetings: store.count('nativeMeeting'), analysis: { connected: Boolean(analysis), records: store.count('sourceAnalysis'), budget: store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 }, externalActionsEnabled: false }, rpaUsed: false });
+      res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.sourceMetadata().reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, nativeMeetings: store.count('nativeMeeting'), meetingDelivery: { connected: Boolean(meetingApi), enabled: env.CLIENT_OPS_MEETING_DELIVERY_ENABLED === 'true', completed: store.count('meetingDelivery'), matchedIdentities: store.list('meetingIdentity').filter(i => i.state === 'matched').length }, analysis: { connected: Boolean(analysis), records: store.count('sourceAnalysis'), budget: store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 }, externalActionsEnabled: false }, rpaUsed: false });
     });
     app.post('/client-ops/v1/google/probe', authorize, async (req, res) => {
       try {
@@ -91,8 +93,16 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
             store.put('sourceHealth', 'work-bot', { source: 'work-bot', state: 'error', checkedAt: new Date().toISOString(), code: 'CHECK_BOT_ACCESS_AND_EVENT_COVERAGE' });
           }
         }
+        if (live && meetingApi && tolkRead) {
+          try {
+            await refreshMeetingIdentities(store, api, tolkRead, { salt: env.CLIENT_OPS_TOKEN_ENCRYPTION_KEY });
+            await pollMeetingBot(engine, meetingApi, { botId: env.CLIENT_OPS_MEETING_BOT_ID });
+            if (env.CLIENT_OPS_MEETING_DELIVERY_ENABLED === 'true') planMeetingDeliveries(engine, { since: env.CLIENT_OPS_MEETING_DELIVERY_SINCE });
+            store.put('sourceHealth', 'meeting-bot', { source: 'meeting-bot', state: 'attendee_only_delivery_active', checkedAt: new Date().toISOString() });
+          } catch { store.put('sourceHealth', 'meeting-bot', { source: 'meeting-bot', state: 'error', code: 'CHECK_MEETING_IDENTITIES_OR_ACCESS', checkedAt: new Date().toISOString() }); }
+        }
         engine.tick();
-        if (live) await drainOutbox(engine, effect => api.transport(effect));
+        if (live) await drainOutbox(engine, effect => effect.kind?.startsWith('meeting.') ? (meetingApi && tolkRead ? transportMeeting(store, meetingApi, tolkRead, effect, { salt: env.CLIENT_OPS_TOKEN_ENCRYPTION_KEY }) : Promise.reject(Object.assign(Error('MEETING_ADAPTER_NOT_CONNECTED'), { knownFailure: true, code: 'MEETING_ADAPTER_NOT_CONNECTED' }))) : api.transport(effect));
         if (live && googleRead) for (const account of store.list('googleAccount')) {
           const last = store.get('sourceHealth', 'gmail:' + account.id);
           if (last && Date.now() - Date.parse(last.checkedAt) < 60_000) continue;
