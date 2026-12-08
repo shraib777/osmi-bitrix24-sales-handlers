@@ -10,7 +10,7 @@ import { OpenAIAnalysis, processSources, recoverAnalysis } from './analysis.mjs'
 import { materializeNativeMeetings } from './tolk-native.mjs';
 import { refreshMeetingIdentities, planMeetingDeliveries, pollMeetingBot, transportMeeting } from './meeting-delivery.mjs';
 import { GoogleMailSender } from './mail-sender.mjs';
-import { previewCRM, processCRM } from './crm-context.mjs';
+import { previewCRM, processCRM,previewConfirmedMail } from './crm-context.mjs';
 import { collectAvailability, processCalendarRequests } from './availability.mjs';
 import { processScheduling, collectJointAvailability, resolveParticipants } from './scheduling.mjs';
 
@@ -36,7 +36,7 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
     let googleOAuth = null, googleRead = null;
     if (env.CLIENT_OPS_GOOGLE_CLIENT_ID && env.CLIENT_OPS_GOOGLE_CLIENT_SECRET) {
       const vault = new TokenVault(store, env.CLIENT_OPS_TOKEN_ENCRYPTION_KEY);
-      googleOAuth = new GoogleOAuth({ store, vault, ownerId: env.CLIENT_OPS_OWNER_ID, clientId: env.CLIENT_OPS_GOOGLE_CLIENT_ID, clientSecret: env.CLIENT_OPS_GOOGLE_CLIENT_SECRET, callbackUrl: env.CLIENT_OPS_GOOGLE_CALLBACK_URL, allowedEmails: String(env.CLIENT_OPS_GOOGLE_ALLOWED_EMAILS || '').split(',').map(s => s.trim()).filter(Boolean) });
+      googleOAuth = new GoogleOAuth({ store, vault, ownerId: env.CLIENT_OPS_OWNER_ID, clientId: env.CLIENT_OPS_GOOGLE_CLIENT_ID, clientSecret: env.CLIENT_OPS_GOOGLE_CLIENT_SECRET, callbackUrl: env.CLIENT_OPS_GOOGLE_CALLBACK_URL, allowedEmails: String(env.CLIENT_OPS_GOOGLE_ALLOWED_EMAILS || '').split(',').map(s => s.trim()).filter(Boolean),mailboxEmails:String(env.CLIENT_OPS_GOOGLE_MAILBOX_EMAILS||'').split(',').map(s=>s.trim()).filter(Boolean) });
       googleRead = new GoogleReadAPI(googleOAuth);
     }
     const tolkRead = env.CLIENT_OPS_TOLK_TOKEN ? new TolkReadAPI({ baseUrl: env.CLIENT_OPS_TOLK_BASE_URL, token: env.CLIENT_OPS_TOLK_TOKEN }) : null;
@@ -52,8 +52,12 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
       res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.sourceMetadata().reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, nativeMeetings: store.count('nativeMeeting'), sourcePayloadBytes: store.sourcePayloadBytes(), meetingDelivery: { connected: Boolean(meetingApi), enabled: env.CLIENT_OPS_MEETING_DELIVERY_ENABLED === 'true', completed: store.count('meetingDelivery'), matchedIdentities: store.list('meetingIdentity').filter(i => i.state === 'matched').length }, analysis: { connected: Boolean(analysis), records: store.count('sourceAnalysis'), budget: store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 }, budgetMigration: store.get('modelBudgetMigration','usage-v1'), externalActionsEnabled: env.CLIENT_OPS_CRM_MODE === 'apply' }, crm: { mode: env.CLIENT_OPS_CRM_MODE === 'apply' ? 'apply' : 'preview', contexts: store.count('crmContext'), updates: store.list('crmUpdate').reduce((counts,row)=>{counts[row.state]=(counts[row.state]||0)+1;return counts;},{}), jobs: store.list('crmJob').reduce((counts,row)=>{counts[row.state]=(counts[row.state]||0)+1;return counts;},{}) }, rpaUsed: false });
     });
     app.get('/client-ops/v1/crm/queue', authorize, (_req,res)=>res.set('cache-control','no-store').json({ok:true,jobs:store.list('crmJob').slice(-30),previews:store.list('crmPreview').slice(-30)}));
+    app.get('/client-ops/v1/intake/diagnostics',authorize,(_req,res)=>{
+      const day=new Date().toISOString().slice(0,10),metadata=store.sourceMetadata().filter(s=>s.source==='gmail');
+      res.set('cache-control','no-store').json({ok:true,day,budget:store.get('modelBudget',day),lifetime:store.get('modelBudgetTotal','all'),accounts:store.list('googleAccount'),sources:metadata.map(s=>({id:s.id,version:s.sourceVersion,state:s.state,analysisId:s.analysisId,holdCode:s.holdCode,observedAt:s.observedAt,bytes:s.serializedBytes})),recentAnalyses:store.list('sourceAnalysis').filter(a=>a.sourceId&&!a.sourceId.startsWith('tolk:')).map(a=>({id:a.id,sourceId:a.sourceId,version:a.version,category:a.value.category,requiresContext:a.value.requiresContext,usage:a.usage}))});
+    });
     app.post('/client-ops/v1/crm/preview', authorize, async(req,res)=>{
-      try {if(!live||!api)throw Error('LIVE_CRM_READ_REQUIRED');const result=await previewCRM(store,api,String(req.body?.sourceId||''));res.set('cache-control','no-store').json({ok:true,result});}
+      try {if(!live||!api)throw Error('LIVE_CRM_READ_REQUIRED');const result=await (req.body?.kind==='mail_confirmation'?previewConfirmedMail:previewCRM)(store,api,String(req.body?.sourceId||''));res.set('cache-control','no-store').json({ok:true,result});}
       catch(error){res.status(400).json({ok:false,code:error.code||'CRM_PREVIEW_FAILED'});}
     });
     app.post('/client-ops/v1/google/probe', authorize, async (req, res) => {

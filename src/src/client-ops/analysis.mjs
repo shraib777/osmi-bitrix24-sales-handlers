@@ -1,8 +1,10 @@
 import { digest } from './engine.mjs';
 import { reserveCall, settleCall, reconcileLegacyBudget } from './model-budget.mjs';
+import { analysisMailBody } from './mail-text.mjs';
+import {indexMailCopies} from './mail-identity.mjs';
 
 const fail = code => Object.assign(new Error(code), { code, knownFailure: true });
-export const ANALYSIS_VERSION = 'evidence-v3';
+export const ANALYSIS_VERSION = 'evidence-v4-current-mail';
 const VERSION = ANALYSIS_VERSION;
 const object = properties => ({ type: 'object', additionalProperties: false, properties, required: Object.keys(properties) });
 const string = { type: 'string' };
@@ -40,7 +42,7 @@ export function sourceText(row) {
     // Never send authentication codes or password reset messages to a model.
     const subject = headers.find(h => h.name?.toLowerCase() === 'subject')?.value || '';
     if (/verification code|one.time|reset.*password|код (?:подтверждения|входа)|восстановлени[ея] парол/i.test(subject)) return { skipped: 'AUTHENTICATION_MESSAGE_EXCLUDED' };
-    text = [...selected, mailText(row.data?.payload) || row.data?.snippet || ''].join('\n');
+    text = [...selected, analysisMailBody(row) || ''].join('\n');
   } else if (row.source === 'kontur_tolk') {
     return { skipped: 'USE_NATIVE_TOLK_RESULTS' };
   } else if (row.source === 'bitrix_documents') text = row.data?.message?.text || '';
@@ -49,7 +51,7 @@ export function sourceText(row) {
   if (!text) return { skipped: 'SOURCE_TEXT_UNAVAILABLE' };
   // Hold long sources for full-document processing; never silently truncate a meeting/TZ.
   if (Buffer.byteLength(text) > 48_000) return { skipped: 'LONG_SOURCE_NEEDS_CHUNKING' };
-  return { text, coverage: row.source === 'gmail' ? 'message_body_attachments_not_reviewed' : row.source === 'kontur_tolk' ? 'transcript_only' : 'publication_original_not_verified' };
+  return { text, coverage: row.source === 'gmail' ? 'current_message_prefix_quoted_history_and_attachments_not_reviewed' : row.source === 'kontur_tolk' ? 'transcript_only' : 'publication_original_not_verified' };
 }
 
 function exactKeys(value, keys) { return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value, k)); }
@@ -102,7 +104,7 @@ export class OpenAIAnalysis {
 }
 
 function sourceBatch(store, limit) {
-  const pending = store.sourceMetadata().filter(x => x.state === 'pending_processing' && x.source !== 'kontur_tolk').sort((a, b) => String(b.observedAt).localeCompare(String(a.observedAt)));
+  const pending = store.sourceMetadata().filter(x => x.state === 'pending_processing' && x.source !== 'kontur_tolk').sort((a, b) => Number(Boolean(store.get('crmContext',b.id)))-Number(Boolean(store.get('crmContext',a.id)))||String(b.observedAt).localeCompare(String(a.observedAt)));
   const groups = new Map();
   for (const row of pending) { if (!groups.has(row.source)) groups.set(row.source, []); groups.get(row.source).push(row); }
   const names = [...groups.keys()].sort(), result = [];
@@ -116,7 +118,15 @@ function sourceBatch(store, limit) {
 }
 
 export async function processSources(store, model, { now = Date.now(), limit = 2, dailyTokens = 100_000, lifetimeTokens = 500_000 } = {}) {
+  indexMailCopies(store);
   if (![dailyTokens, lifetimeTokens].every(x => Number.isSafeInteger(x) && x > 0)) throw fail('MODEL_BUDGET_REQUIRED');
+  // Header-proven bulk and authentication messages need no paid model call.
+  for(const meta of store.sourceMetadata().filter(s=>s.source==='gmail'&&s.state==='pending_processing'&&s.serializedBytes<2_000_000).slice(-40)){
+    const row=store.get('sourceInbox',meta.id),headers=row.data?.payload?.headers||[];
+    if(headers.some(h=>['list-unsubscribe','list-id'].includes(h.name?.toLowerCase())||h.name?.toLowerCase()==='precedence'&&/bulk|list/i.test(h.value))){
+      store.patchSource(row.id,{state:'non_client_bulk_mail',holdCode:'BULK_HEADERS_CONTEXT_ONLY'});
+    }else if(sourceText(row).skipped==='AUTHENTICATION_MESSAGE_EXCLUDED')store.patchSource(row.id,{state:'authentication_message_excluded',holdCode:'AUTHENTICATION_MESSAGE_EXCLUDED'});
+  }
   reconcileLegacyBudget(store,{legacyReservation:record=>{
     if(record.version!==VERSION||record.model!==model.model)return null;
     const source=store.get('sourceInbox',record.sourceId);if(!source||source.sourceVersion!==record.sourceVersion)return null;

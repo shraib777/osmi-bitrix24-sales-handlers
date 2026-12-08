@@ -1,9 +1,11 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import {registerMailCopy,indexMailCopies} from './mail-identity.mjs';
 
 const fail = code => Object.assign(new Error(code), { code, knownFailure: true });
 const hash = value => createHash('sha256').update(value).digest('hex');
 const email = value => String(value || '').trim().toLowerCase();
 export const GOOGLE_SCOPES = ['openid', 'email', 'https://www.googleapis.com/auth/gmail.readonly', 'https://www.googleapis.com/auth/gmail.send', 'https://www.googleapis.com/auth/calendar.events', 'https://www.googleapis.com/auth/calendar.events.freebusy', 'https://www.googleapis.com/auth/drive.readonly'];
+export const GOOGLE_MAIL_SCOPES = GOOGLE_SCOPES.filter(s=>!s.includes('/calendar.')&&!s.includes('/drive.'));
 
 export class TokenVault {
   constructor(store, key) {
@@ -27,9 +29,11 @@ export class TokenVault {
 }
 
 export class GoogleOAuth {
-  constructor({ store, vault, ownerId, clientId, clientSecret, callbackUrl, allowedEmails, fetchImpl = fetch, now = () => Date.now() }) {
+  constructor({ store, vault, ownerId, clientId, clientSecret, callbackUrl, allowedEmails, mailboxEmails = [], fetchImpl = fetch, now = () => Date.now() }) {
     Object.assign(this, { store, vault, ownerId: String(ownerId), clientId, clientSecret, callbackUrl, fetch: fetchImpl, now });
     this.allowed = new Set((allowedEmails || []).map(email));
+    this.mailboxes=new Set(mailboxEmails.map(email));
+    if([...this.mailboxes].some(a=>!this.allowed.has(a)))throw fail('GOOGLE_MAILBOX_POLICY_INVALID');
     const url = new URL(callbackUrl);
     if (url.protocol !== 'https:' || url.search || url.hash || !clientId || !clientSecret || !this.allowed.size) throw fail('GOOGLE_CONFIGURATION_REQUIRED');
   }
@@ -40,9 +44,10 @@ export class GoogleOAuth {
     const state = randomBytes(32).toString('base64url'), verifier = randomBytes(48).toString('base64url');
     const id = 'google-state:' + hash(state);
     this.vault.save(id, { verifier });
-    this.store.put('oauthState', hash(state), { requestedEmail: account, actorId: this.ownerId, expiresAt: this.now() + 600_000, used: false });
+    const scopes=this.mailboxes.has(account)?GOOGLE_MAIL_SCOPES:GOOGLE_SCOPES;
+    this.store.put('oauthState', hash(state), { requestedEmail: account, actorId: this.ownerId, scopes, expiresAt: this.now() + 600_000, used: false });
     const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
-    url.search = new URLSearchParams({ client_id: this.clientId, redirect_uri: this.callbackUrl, response_type: 'code', scope: GOOGLE_SCOPES.join(' '), access_type: 'offline', prompt: 'consent', state, login_hint: account, code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url') }).toString();
+    url.search = new URLSearchParams({ client_id: this.clientId, redirect_uri: this.callbackUrl, response_type: 'code', scope: scopes.join(' '), access_type: 'offline', prompt: 'consent', state, login_hint: account, code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url') }).toString();
     return url.href;
   }
   async tokenRequest(values) {
@@ -71,9 +76,9 @@ export class GoogleOAuth {
     const prior = this.vault.read('google:' + account), refreshToken = tokens.refresh_token || prior?.refreshToken;
     if (!refreshToken) throw fail('GOOGLE_OFFLINE_ACCESS_REQUIRED');
     const granted = new Set(String(tokens.scope || '').split(' '));
-    if (!GOOGLE_SCOPES.filter(s => !['openid', 'email'].includes(s)).every(s => granted.has(s))) throw fail('GOOGLE_PARTIAL_CONSENT');
+    if (!(saved.scopes||GOOGLE_SCOPES).filter(s => !['openid', 'email'].includes(s)).every(s => granted.has(s))) throw fail('GOOGLE_PARTIAL_CONSENT');
     this.vault.save('google:' + account, { accessToken: tokens.access_token, refreshToken, expiresAt: this.now() + tokens.expires_in * 1000 });
-    this.store.put('googleAccount', account, { id: account, connectedAt: new Date(this.now()).toISOString(), scopes: [...granted], state: 'connected_read_only', senderVerified: false });
+    this.store.put('googleAccount', account, { id: account, actorId:this.ownerId, calendarEnabled:!this.mailboxes.has(account), purpose:this.mailboxes.has(account)?'sales_mailbox':'personal_workspace', connectedAt: new Date(this.now()).toISOString(), scopes: [...granted], state: 'connected_read_only', senderVerified: false });
     return { account, state: 'connected_read_only' };
   }
   async accessToken(account) {
@@ -102,6 +107,7 @@ export class GoogleReadAPI {
     return this.get(account, 'https://www.googleapis.com/gmail/v1/users/me/messages?' + q);
   }
   message(account, messageId) { return this.get(account, `https://www.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}?format=full`); }
+  thread(account, threadId) { return this.get(account, `https://www.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(threadId)}?format=full`); }
   events(account, calendarId, timeMin, timeMax, pageToken) {
     const q = new URLSearchParams({ timeMin, timeMax, singleEvents: 'true', maxResults: '250', orderBy: 'startTime' }); if (pageToken) q.set('pageToken', pageToken);
     return this.get(account, `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?${q}`);
@@ -149,6 +155,7 @@ export async function probeGoogleServices(api, account, at = Date.now()) {
 }
 
 export async function collectGoogleMail(store, api, account, { now = Date.now(), limit = 100 } = {}) {
+  indexMailCopies(store);
   const key = 'gmail:' + account, cursor = store.get('sourceCursor', key);
   const since = cursor?.scanSince || cursor?.checkedThrough || new Date(now - 86400_000).toISOString();
   const through = cursor?.scanThrough || new Date(now).toISOString();
@@ -164,7 +171,8 @@ export async function collectGoogleMail(store, api, account, { now = Date.now(),
       const data = await api.message(account, candidate.id);
       if (data.id !== candidate.id || !data.threadId) throw fail('GMAIL_MESSAGE_ID_UNCONFIRMED');
       store.transaction(() => {
-        store.put('sourceInbox', id, { id, source: 'gmail', accountId: account, sourceId: data.id, sourceVersion: data.historyId || data.internalDate, threadId: data.threadId, sourceRef: `https://mail.google.com/mail/u/?authuser=${encodeURIComponent(account)}#all/${data.id}`, observedAt: new Date(now).toISOString(), acl: { account }, data, state: 'pending_processing' });
+        const source={ id, source: 'gmail', accountId: account, sourceId: data.id, sourceVersion: data.historyId || data.internalDate, threadId: data.threadId, sourceRef: `https://mail.google.com/mail/u/?authuser=${encodeURIComponent(account)}#all/${data.id}`, observedAt: new Date(now).toISOString(), acl: { account }, data, state: 'pending_processing' };
+        store.put('sourceInbox', id, {...registerMailCopy(store,source),mailIdentityChecked:true});
       });
     }
     pageToken = page.nextPageToken;
