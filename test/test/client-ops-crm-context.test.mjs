@@ -65,3 +65,9 @@ test('vendor offers, invitations and job applications never become CRM client up
  const bulk=source();bulk.data.payload.headers.push({name:'List-Unsubscribe',value:'<mailto:unsubscribe@example.org>'});
  assert.equal((await resolveMailDeal(f.store,f.api,bulk)).state,'not_external_client_mail');
 });
+test('alternative MIME bodies are compared once; attachments and HTML-only authorship do not become new field facts',async t=>{
+ const f=await fixture(t),s=source();s.data.payload={mimeType:'multipart/alternative',headers:s.data.payload.headers,parts:[{mimeType:'text/plain',body:{data:Buffer.from(text).toString('base64url')}},{mimeType:'text/html',body:{data:Buffer.from('<p>'+text+'</p>').toString('base64url')}}]};
+ assert.equal((await resolveMailDeal(f.store,f.api,s)).dealId,'7');
+ const html=source();html.data.payload.mimeType='text/html';html.data.payload.body.data=Buffer.from('<div>'+text+'</div>').toString('base64url');
+ assert.equal(Object.keys(planCRMFields(deal(),analysis(),html,schema()).fields).length,0);
+});

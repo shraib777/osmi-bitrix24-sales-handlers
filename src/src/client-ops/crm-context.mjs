@@ -1,5 +1,5 @@
 import {digest} from './engine.mjs';
-import {mailText,sourceText,validateAnalysis,ANALYSIS_VERSION} from './analysis.mjs';
+import {sourceText,validateAnalysis,ANALYSIS_VERSION} from './analysis.mjs';
 import {FIELDS,ENUMS,calculateScoring,calculateScoringInputHash,buildUpdateFields} from '../scoring.mjs';
 
 const fail=code=>Object.assign(Error(code),{code});
@@ -9,9 +9,17 @@ const address=value=>{const s=String(value||'').trim(),m=s.match(/^[^<>]*<([^<>]
 export const KEY_REQUEST='UF_CRM_1761827478615';
 export function plainActivity(value){return norm(String(value||'').replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'').replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi,'').replace(/<[^>]+>/g,' ').replace(/&nbsp;|&#160;/g,' ').replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'"));}
 function header(source,name){const values=(source.data?.payload?.headers||[]).filter(h=>h.name?.toLowerCase()===name);return values.length===1?String(values[0].value||''):'';}
+function preferredMail(payload){
+  if(!payload||payload.filename)return null;
+  if(payload.mimeType==='text/plain'&&payload.body?.data)return{text:Buffer.from(payload.body.data,'base64url').toString('utf8'),plain:true};
+  if(payload.mimeType==='text/html'&&payload.body?.data)return{text:plainActivity(Buffer.from(payload.body.data,'base64url').toString('utf8')),plain:false};
+  if(payload.mimeType==='message/rfc822')return null;
+  const parts=(payload.parts||[]).map(preferredMail).filter(Boolean);return parts.find(p=>p.plain)||parts[0]||null;
+}
 export function currentMailBody(source){
   // Quoted history is context, never a new assertion by the current author.
-  return mailText(source.data?.payload).split(/\n(?:\s*>|On .+wrote:|.+написал\(а\):|_{5,}|-{3,}\s*(?:Original|Forwarded|Пересылаемое|Исходное))/i)[0].trim();
+  const body=preferredMail(source.data?.payload);if(!body?.plain)return '';
+  return body.text.split(/\n(?:\s*>|On .+wrote:|.+написал\(а\):|_{5,}|-{3,}\s*(?:Original|Forwarded|Пересылаемое|Исходное))/i)[0].trim();
 }
 export function externalMail(source,store){
   if(source.source!=='gmail'||(source.data?.labelIds||[]).includes('SENT'))return null;
@@ -19,7 +27,7 @@ export function externalMail(source,store){
   const sender=address(header(source,'from'));
   const staff=(store.get('staffDirectory','current')?.users||[]).map(u=>u.email);
   if(!sender||sender===source.accountId||staff.includes(sender)||/@(?:osmi-it\.ru|osmi-ai\.ru|myosminozhka\.ru)$/.test(sender))return null;
-  return {sender,subject:header(source,'subject'),body:mailText(source.data?.payload),occurredAt:new Date(Number(source.data?.internalDate)).toISOString()};
+  return {sender,subject:header(source,'subject'),body:preferredMail(source.data?.payload)?.text||'',occurredAt:new Date(Number(source.data?.internalDate)).toISOString()};
 }
 
 export async function resolveMailDeal(store,api,source){
