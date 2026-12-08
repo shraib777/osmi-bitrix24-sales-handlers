@@ -3,7 +3,7 @@ import {openStore} from '../../src/src/client-ops/store.mjs';import {OperationsE
 import {KEY_REQUEST,planCRMFields,resolveMailDeal,previewCRM,applyCRM} from '../../src/src/client-ops/crm-context.mjs';import {FIELDS,ENUMS} from '../../src/src/scoring.mjs';
 const text='Нужно внедрить агента для обработки заявок клиентов. На проект выделено 5 млн рублей.';
 const source=(body=text)=>({id:'account:message',source:'gmail',accountId:'manager@osmi-it.ru',sourceId:'message',sourceVersion:'1',threadId:'thread',sourceRef:'https://mail.google.com/#all/message',state:'analyzed_context_pending',analysisId:'a',data:{internalDate:String(Date.parse('2026-12-08T10:00:00Z')),labelIds:['INBOX'],payload:{mimeType:'text/plain',headers:[{name:'From',value:'Client <client@example.org>'},{name:'Subject',value:'Новая задача'}],body:{data:Buffer.from(body).toString('base64url')}}}});
-const analysis=(facts=[{kind:'need',value:'Агент заявок',quote:'Нужно внедрить агента для обработки заявок клиентов.'},{kind:'budget_client',value:'5 млн рублей',quote:'На проект выделено 5 млн рублей.'}])=>({id:'a',sourceVersion:'1',value:{category:'sales_inquiry',summary:'Запрос клиента',facts,commitments:[],openQuestions:[],requiresContext:false}});
+const analysis=(facts=[{kind:'need',value:'Агент заявок',quote:'Нужно внедрить агента для обработки заявок клиентов.'},{kind:'budget_client',value:'5 млн рублей',quote:'На проект выделено 5 млн рублей.'}])=>({id:'a',sourceVersion:'1',version:'evidence-v3',value:{category:'sales_inquiry',summary:'Запрос клиента',facts,commitments:[],openQuestions:[],requiresContext:false}});
 const schema=()=>({[KEY_REQUEST]:{type:'string',formLabel:'Ключевой запрос'},[FIELDS.budget]:{type:'enumeration',items:[{ID:'2321',VALUE:'От 3 млн ₽'},{ID:'2323',VALUE:'Ниже 3 млн ₽'},{ID:'2325',VALUE:'Неизвестен'}]},[FIELDS.recommendation]:{type:'enumeration',items:[{ID:'2343'},{ID:'2345'},{ID:'2347'}]},[FIELDS.reason]:{type:'string'},[FIELDS.inputHash]:{type:'string'}});
 const deal=()=>({ID:'7',CLOSED:'N',COMPANY_ID:'2',CONTACT_ID:'3',ASSIGNED_BY_ID:'9',STAGE_ID:'NEW',OPPORTUNITY:'9000000',[FIELDS.budget]:ENUMS.budget.unknown,[FIELDS.decision]:ENUMS.decision.take});
 const fixture=async t=>{const store=await openStore(':memory:');t.after(()=>store.close());store.put('sourceInbox',source().id,source());store.put('sourceAnalysis','a',analysis());let current=deal(),updates=0,comments=0;const calls=[];
@@ -55,4 +55,13 @@ test('won or lost deals remain context-only and do not reopen from project messa
 test('a CRM email binding alone is insufficient when the sender is not a linked client',async t=>{
  const f=await fixture(t),original=f.api.call;f.api.call=async(m,p)=>m==='crm.duplicate.findbycomm'?{}:original(m,p);
  assert.equal((await resolveMailDeal(f.store,f.api,source())).state,'client_contact_not_linked');assert.equal(f.counts().updates,0);
+});
+test('vendor offers, invitations and job applications never become CRM client updates',async t=>{
+ const f=await fixture(t);for(const category of ['vendor_offer','event_invitation','newsletter','job_application','service_notification']){
+  f.store.put('sourceAnalysis','a',{...analysis(),value:{...analysis().value,category}});
+  assert.equal((await previewCRM(f.store,f.api,source().id)).state,'not_client_work');
+ }
+ assert.equal(f.calls.length,0);assert.equal(f.counts().updates,0);
+ const bulk=source();bulk.data.payload.headers.push({name:'List-Unsubscribe',value:'<mailto:unsubscribe@example.org>'});
+ assert.equal((await resolveMailDeal(f.store,f.api,bulk)).state,'not_external_client_mail');
 });
