@@ -23,7 +23,9 @@ export class OpsBitrixAPI {
     if (effect.kind === 'notify') {
       const fields = { message: effect.message, urlPreview: false };
       if (effect.keyboard?.length) {
-        if (!Array.isArray(effect.keyboard) || effect.keyboard.length > 10 || effect.keyboard.some(b => b.COMMAND !== 'summary' || !/^[a-f0-9]{64}$/.test(b.COMMAND_PARAMS) || typeof b.TEXT !== 'string')) throw fail('INVALID_MEETING_KEYBOARD');
+        const validButton=b=>typeof b.TEXT==='string'&&b.TEXT.length<=80&&Object.keys(b).every(k=>['TEXT','COMMAND','COMMAND_PARAMS'].includes(k))&&(
+          ['summary','calconfirm','calcancel','calremove','caldelete'].includes(b.COMMAND)?/^[a-f0-9]{64}$/.test(b.COMMAND_PARAMS):['calendar','calpeople','calview','caljoint','meet','mymeetings'].includes(b.COMMAND)&&b.COMMAND_PARAMS==='');
+        if (!Array.isArray(effect.keyboard) || effect.keyboard.length > 10 || effect.keyboard.some(b => !validButton(b))) throw fail('INVALID_MEETING_KEYBOARD');
         fields.keyboard = effect.keyboard;
       }
       if (effect.actionId && effect.purpose === 'approval') fields.keyboard = [
