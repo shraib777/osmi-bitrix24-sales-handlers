@@ -94,6 +94,10 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
     const once = async () => {
       if (stopping || running) return;
       running = (async () => {
+        try {
+          const compacted = store.compactSources();
+          if (compacted.checked) store.put('sourceHealth', 'source-storage', { source: 'source-storage', state: 'lossless_transcript_compression', ...compacted, totalSavedBytes: store.get('storageCompaction', 'tolk')?.savedBytes || 0, checkedAt: new Date().toISOString() });
+        } catch { store.put('sourceHealth', 'source-storage', { source: 'source-storage', state: 'held', code: 'CHECK_SOURCE_STORAGE_INTEGRITY', checkedAt: new Date().toISOString() }); }
         if (live) {
           try {
             await pollBot(engine, api, { botId: env.CLIENT_OPS_BOT_ID, live, googleOAuth });
