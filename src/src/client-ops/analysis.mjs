@@ -1,4 +1,5 @@
 import { digest } from './engine.mjs';
+import { reserveCall, settleCall, reconcileLegacyBudget } from './model-budget.mjs';
 
 const fail = code => Object.assign(new Error(code), { code, knownFailure: true });
 const VERSION = 'evidence-v2';
@@ -22,7 +23,7 @@ function redact(text) {
     .replace(/(https:\/\/[^\s/]+\/rest\/\d+\/)[^\s/]+/g, '$1[REDACTED_SECRET]')
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~-]+/gi, '$1[REDACTED_SECRET]');
 }
-function mailText(payload) {
+export function mailText(payload) {
   if (!payload) return '';
   if (payload.mimeType === 'text/plain' && payload.body?.data) return Buffer.from(payload.body.data, 'base64url').toString('utf8');
   const parts = (payload.parts || []).map(mailText).filter(Boolean);
@@ -115,6 +116,11 @@ function sourceBatch(store, limit) {
 
 export async function processSources(store, model, { now = Date.now(), limit = 2, dailyTokens = 100_000, lifetimeTokens = 500_000 } = {}) {
   if (![dailyTokens, lifetimeTokens].every(x => Number.isSafeInteger(x) && x > 0)) throw fail('MODEL_BUDGET_REQUIRED');
+  reconcileLegacyBudget(store,{legacyReservation:record=>{
+    if(record.version!==VERSION||record.model!==model.model)return null;
+    const source=store.get('sourceInbox',record.sourceId);if(!source||source.sourceVersion!==record.sourceVersion)return null;
+    const extracted=sourceText(source);return extracted.text?model.reservation(extracted.text):null;
+  }});
   const health = store.get('sourceHealth', 'openai-analysis');
   if (health?.retryAt && Date.parse(health.retryAt) > now) return { state: health.state, processed: 0 };
   const day = new Date(now).toISOString().slice(0, 10), at = new Date(now).toISOString();
@@ -136,9 +142,11 @@ export async function processSources(store, model, { now = Date.now(), limit = 2
       return { state, processed };
     }
     // Durable reservation precedes every paid call. It remains charged on timeout/crash.
+    let call;
     store.transaction(() => {
       ledger.reserved += reservation; ledger.calls++; lifetime.reserved += reservation; lifetime.calls++;
       store.put('modelBudget', day, ledger); store.put('modelBudgetTotal', 'all', lifetime);
+      call = reserveCall(store, { now, reservation, model: model.model, sourceId: row.id });
       store.put('sourceInbox', row.id, { ...row, state: 'analysis_running', analysisAttempt: key });
     });
     try {
@@ -148,11 +156,13 @@ export async function processSources(store, model, { now = Date.now(), limit = 2
         // Re-read to avoid overwriting a source version collected during an async call.
         const current = store.get('sourceInbox', row.id);
         if (current?.sourceVersion === row.sourceVersion) store.put('sourceInbox', row.id, { ...current, state: 'analyzed_context_pending', analysisId: key });
+        settleCall(store, call.id, result);
       });
+      Object.assign(ledger, store.get('modelBudget', day)); Object.assign(lifetime, store.get('modelBudgetTotal', 'all'));
       processed++;
     } catch (error) {
       const code = error.code || 'MODEL_PROCESSING_FAILED';
-      if (error.rejectedAnalysis) store.put('rejectedAnalysis', key, { id: key, sourceId: row.id, sourceVersion: row.sourceVersion, acl: row.acl, ...error.rejectedAnalysis, diagnostics: error.diagnostics, code, rejectedAt: at });
+      if (error.rejectedAnalysis) {store.put('rejectedAnalysis', key, { id: key, sourceId: row.id, sourceVersion: row.sourceVersion, acl: row.acl, ...error.rejectedAnalysis, diagnostics: error.diagnostics, code, rejectedAt: at });settleCall(store,call.id,error.rejectedAnalysis);Object.assign(ledger,store.get('modelBudget',day));Object.assign(lifetime,store.get('modelBudgetTotal','all'));}
       const billing = ['OPENAI_BILLING_REQUIRED', 'OPENAI_ACCESS_REQUIRED', 'OPENAI_RATE_LIMITED'].includes(code);
       store.put('sourceInbox', row.id, { ...row, state: billing ? 'pending_processing' : 'analysis_held', holdCode: code });
       // One source failing evidence checks must not stall unrelated documents.

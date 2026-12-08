@@ -10,6 +10,7 @@ import { OpenAIAnalysis, processSources, recoverAnalysis } from './analysis.mjs'
 import { materializeNativeMeetings } from './tolk-native.mjs';
 import { refreshMeetingIdentities, planMeetingDeliveries, pollMeetingBot, transportMeeting } from './meeting-delivery.mjs';
 import { GoogleMailSender } from './mail-sender.mjs';
+import { previewCRM, processCRM } from './crm-context.mjs';
 
 function equal(a, b) { const x = Buffer.from(a || ''), y = Buffer.from(b || ''); return x.length === y.length && timingSafeEqual(x, y); }
 
@@ -46,7 +47,12 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
     };
     app.get('/client-ops/health', (_req, res) => res.json({ ok: true, mode: env.CLIENT_OPS_MODE, liveConnected: Boolean(live && api) }));
     app.get('/client-ops/v1/status', authorize, (_req, res) => {
-      res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.sourceMetadata().reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, nativeMeetings: store.count('nativeMeeting'), sourcePayloadBytes: store.sourcePayloadBytes(), meetingDelivery: { connected: Boolean(meetingApi), enabled: env.CLIENT_OPS_MEETING_DELIVERY_ENABLED === 'true', completed: store.count('meetingDelivery'), matchedIdentities: store.list('meetingIdentity').filter(i => i.state === 'matched').length }, analysis: { connected: Boolean(analysis), records: store.count('sourceAnalysis'), budget: store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 }, externalActionsEnabled: false }, rpaUsed: false });
+      res.set('cache-control', 'no-store').json({ ok: true, mode: env.CLIENT_OPS_MODE, installationId: installation.id, processId, sourceHealth: store.list('sourceHealth'), intake: store.sourceMetadata().reduce((counts, row) => { counts[row.state] = (counts[row.state] || 0) + 1; return counts; }, {}), pendingActions: store.list('action').filter(a => a.status === 'awaiting_approval').length, googleAccounts: store.list('googleAccount').length, nativeMeetings: store.count('nativeMeeting'), sourcePayloadBytes: store.sourcePayloadBytes(), meetingDelivery: { connected: Boolean(meetingApi), enabled: env.CLIENT_OPS_MEETING_DELIVERY_ENABLED === 'true', completed: store.count('meetingDelivery'), matchedIdentities: store.list('meetingIdentity').filter(i => i.state === 'matched').length }, analysis: { connected: Boolean(analysis), records: store.count('sourceAnalysis'), budget: store.get('modelBudgetTotal', 'all') || { reserved: 0, calls: 0 }, budgetMigration: store.get('modelBudgetMigration','usage-v1'), externalActionsEnabled: env.CLIENT_OPS_CRM_MODE === 'apply' }, crm: { mode: env.CLIENT_OPS_CRM_MODE === 'apply' ? 'apply' : 'preview', contexts: store.count('crmContext'), updates: store.list('crmUpdate').reduce((counts,row)=>{counts[row.state]=(counts[row.state]||0)+1;return counts;},{}), jobs: store.list('crmJob').reduce((counts,row)=>{counts[row.state]=(counts[row.state]||0)+1;return counts;},{}) }, rpaUsed: false });
+    });
+    app.get('/client-ops/v1/crm/queue', authorize, (_req,res)=>res.set('cache-control','no-store').json({ok:true,jobs:store.list('crmJob').slice(-30),previews:store.list('crmPreview').slice(-30)}));
+    app.post('/client-ops/v1/crm/preview', authorize, async(req,res)=>{
+      try {if(!live||!api)throw Error('LIVE_CRM_READ_REQUIRED');const result=await previewCRM(store,api,String(req.body?.sourceId||''));res.set('cache-control','no-store').json({ok:true,result});}
+      catch(error){res.status(400).json({ok:false,code:error.code||'CRM_PREVIEW_FAILED'});}
     });
     app.post('/client-ops/v1/google/probe', authorize, async (req, res) => {
       try {
@@ -138,6 +144,7 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
         }
         if (live) materializeNativeMeetings(store);
         if (live && analysis && env.CLIENT_OPS_ANALYSIS_ENABLED === 'true') await processSources(store, analysis, { dailyTokens: Number(env.CLIENT_OPS_ANALYSIS_DAILY_TOKENS || 100_000), lifetimeTokens: Number(env.CLIENT_OPS_ANALYSIS_LIFETIME_TOKENS || 500_000) });
+        if (live && api) await processCRM(engine,api,{apply:env.CLIENT_OPS_CRM_MODE==='apply'});
       })().catch(() => { console.error(JSON.stringify({ event: 'client_ops.cycle_failed', code: 'CHECK_ACCESS_OR_PENDING_ACTIONS' })); }).finally(() => { running = null; });
       await running;
     };

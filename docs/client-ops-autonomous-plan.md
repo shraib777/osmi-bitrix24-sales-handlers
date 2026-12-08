@@ -60,3 +60,17 @@ Only the owner can issue /identity <Tolk key> <B24 user ID> in the working bot. 
 ## Approved sender validation
 
 An authenticated sender probe sends one fixed technical email from the approved info@osmi-it.ru to the connected account itself. No client recipient, subject or body is accepted from ingress. MIME uses base64url and a unique persisted Message-ID. Verification reads the resulting sent message and rejects a rewritten From address. Known failures and unknown sends are not blindly repeated; unknown results reconcile using the unique Message-ID. The verification timestamp refers to the original send, not a later read. This validates the initial sender setup; it does not enable client mailing by itself.
+
+## CRM evidence projection (2026-12-08)
+
+The first CRM adapter resolves an external Gmail message through an existing CRM email activity with the same sender, subject and normalized full body, then reads that activity's deal bindings. It also verifies that the sender is a linked client contact/company. Names, similar subjects, one company contact and model-provided IDs do not choose a deal. Multiple bound deals, incomplete scans and missing links stay pending for context. Won/lost sales remain context-only for routine project email.
+
+A preview revalidates the accepted analysis against the source, excludes quoted history from new assertions, and proposes filling an empty key-request field and a previously unknown budget band from an explicit project budget. The existing 3m scoring rules are reused; 2.5m pricing anchors, pilot/monthly budgets, ranges and changed existing budget bands are not silently promoted to new client facts. Manager decisions, sale amounts, stages, company/contact links and owner are outside this first adapter's write set.
+
+`CLIENT_OPS_CRM_MODE=apply` enables the reviewed projection. The default is preview. Protected `/client-ops/v1/crm/queue` and `/client-ops/v1/crm/preview` expose reviewable proposals; they do not accept arbitrary target fields or writes. Before applying, the plan is rebuilt from current source, binding, schema and deal values. Successful field changes are read back, audited, documented in a separate timeline comment and reported privately to the current responsible manager. Unknown update/comment outcomes are never blindly replayed. A saved original plan supports completing a missing audit comment after a verified field update.
+
+New inquiries without an existing CRM email binding, full meeting-to-deal interpretation, additional field mappings, stage movement and deal creation remain separate work. This adapter does not copy private meeting protocols into CRM.
+
+## Confirmed model usage accounting
+
+Every new model call reserves its conservative maximum before the paid request. Confirmed API usage settles that call once and releases its unused reservation. Timeouts/crashes keep the entire reservation. Daily/lifetime caps remain unchanged. A one-time legacy reconciliation requires either complete unique usage evidence for all attempts or reproducible evidence-v2 accepted requests with unchanged source versions. Partial reconciliation refunds only those individually proven requests; unresolved attempts stay charged.
