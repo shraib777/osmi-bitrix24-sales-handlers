@@ -11,25 +11,35 @@ export async function openStore(filename) {
   const all = db.prepare('SELECT value FROM ops_records WHERE kind=? ORDER BY id');
   const count = db.prepare('SELECT count(*) AS total FROM ops_records WHERE kind=?');
   const put = db.prepare('INSERT INTO ops_records(kind,id,value) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET value=excluded.value');
-  const sourceMeta = db.prepare("SELECT json_remove(value, '$.data') AS value, length(CAST(value AS BLOB)) AS bytes FROM ops_records WHERE kind='sourceInbox' AND id=?");
-  const sourceMetas = db.prepare("SELECT json_remove(value, '$.data') AS value, length(CAST(value AS BLOB)) AS bytes FROM ops_records WHERE kind='sourceInbox' ORDER BY id");
+  const sourceMetas = db.prepare("SELECT json_remove(value, '$.data') AS value, length(CAST(value AS BLOB)) AS bytes, json_extract(value,'$.data.recording') AS recording FROM ops_records WHERE kind='sourceInbox' ORDER BY id");
   const patchSource = db.prepare("UPDATE ops_records SET value=json_patch(value, ?) WHERE kind='sourceInbox' AND id=?");
   const nativeTolk = db.prepare("SELECT json_object('recording',json_extract(value,'$.data.recording'),'shortSummaryV2',json_extract(value,'$.data.artifacts.shortSummaryV2'),'protocolV2',json_extract(value,'$.data.artifacts.protocolV2')) AS value FROM ops_records WHERE kind='sourceInbox' AND id=?");
-  const metadata = row => row ? { ...JSON.parse(row.value), serializedBytes: row.bytes } : null;
+  const recordingMetadata = recording => recording ? { title: recording.title, createdDate: recording.createdDate, participants: (recording.participants || []).map(p => ({ isAnonymous: p.isAnonymous, anonymousName: p.anonymousName, userInfo: p.userInfo ? { key: p.userInfo.key, firstname: p.userInfo.firstname, surname: p.userInfo.surname } : null })) } : undefined;
+  let sourceCache = new Map();
+  // One cold scan; every subsequent status/identity/queue scan reads compact metadata.
+  for (const row of sourceMetas.iterate()) sourceCache.set(JSON.parse(row.value).id, { ...JSON.parse(row.value), serializedBytes: row.bytes, ...(row.recording ? { recording: recordingMetadata(JSON.parse(row.recording)) } : {}) });
   let depth = 0;
   return {
     get(kind, id) { const row = read.get(kind, String(id)); return row ? JSON.parse(row.value) : null; },
     list(kind) { return all.all(kind).map(row => JSON.parse(row.value)); },
     count(kind) { return count.get(kind).total; },
-    sourceMetadata(id) { return id === undefined ? [...sourceMetas.iterate()].map(metadata) : metadata(sourceMeta.get(String(id))); },
-    patchSource(id, changes) { patchSource.run(JSON.stringify(changes), String(id)); },
+    sourceMetadata(id) { return id === undefined ? [...sourceCache.values()].map(v => structuredClone(v)) : structuredClone(sourceCache.get(String(id)) || null); },
+    patchSource(id, changes) {
+      patchSource.run(JSON.stringify(changes), String(id));
+      const old = sourceCache.get(String(id));
+      if (old) { const next = { ...old, ...structuredClone(changes), serializedBytes: old.serializedBytes + Buffer.byteLength(JSON.stringify(changes)) }; for (const [k,v] of Object.entries(changes)) if (v === null) delete next[k]; sourceCache.set(String(id), next); }
+    },
     tolkNative(id) { const row = nativeTolk.get(String(id)); return row ? JSON.parse(row.value) : null; },
-    put(kind, id, value) { put.run(kind, String(id), JSON.stringify(value)); return value; },
+    put(kind, id, value) {
+      const json = JSON.stringify(value); put.run(kind, String(id), json);
+      if (kind === 'sourceInbox') { const { data, ...meta } = value; sourceCache.set(String(id), { ...structuredClone(meta), serializedBytes: Buffer.byteLength(json), ...(data?.recording ? { recording: recordingMetadata(data.recording) } : {}) }); }
+      return value;
+    },
     transaction(fn) {
       if (depth) return fn();
-      db.exec('BEGIN IMMEDIATE'); depth++;
+      db.exec('BEGIN IMMEDIATE'); depth++; const sourceBefore = new Map(sourceCache);
       try { const result = fn(); if (result?.then) throw new Error('ASYNC_TRANSACTION_FORBIDDEN'); db.exec('COMMIT'); return result; }
-      catch (error) { db.exec('ROLLBACK'); throw error; }
+      catch (error) { db.exec('ROLLBACK'); sourceCache = sourceBefore; throw error; }
       finally { depth--; }
     },
     close() { db.close(); }
