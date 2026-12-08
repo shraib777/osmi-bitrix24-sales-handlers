@@ -56,3 +56,7 @@ The separate meeting bot supports /meetings and attendee-authorised /summary. De
 Automatic delivery starts from an explicit activation timestamp; history is searchable by its actual attendees without unsolicited archive broadcasts. Message-part receipts freeze unknown results across restarts. These notifications do not create project tasks or mutate CRM. Verified external email delivery still depends on the approved sender adapter. Anonymous attendees have no automatic identity inference.
 
 Only the owner can issue /identity <Tolk key> <B24 user ID> in the working bot. Confirmed pairs remain bound to exact source/target account emails and active status. Two differing-email account pairs were explicitly approved by the owner in chat; configuration is applied through authentic private B24 owner commands.
+
+## Approved sender validation
+
+An authenticated sender probe sends one fixed technical email from the approved info@osmi-it.ru to the connected account itself. No client recipient, subject or body is accepted from ingress. MIME uses base64url and a unique persisted Message-ID. Verification reads the resulting sent message and rejects a rewritten From address. Known failures and unknown sends are not blindly repeated; unknown results reconcile using the unique Message-ID. The verification timestamp refers to the original send, not a later read. This validates the initial sender setup; it does not enable client mailing by itself.
