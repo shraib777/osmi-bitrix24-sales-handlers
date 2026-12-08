@@ -22,6 +22,10 @@ export class OpsBitrixAPI {
   async transport(effect) {
     if (effect.kind === 'notify') {
       const fields = { message: effect.message, urlPreview: false };
+      if (effect.keyboard?.length) {
+        if (!Array.isArray(effect.keyboard) || effect.keyboard.length > 10 || effect.keyboard.some(b => b.COMMAND !== 'summary' || !/^[a-f0-9]{64}$/.test(b.COMMAND_PARAMS) || typeof b.TEXT !== 'string')) throw fail('INVALID_MEETING_KEYBOARD');
+        fields.keyboard = effect.keyboard;
+      }
       if (effect.actionId && effect.purpose === 'approval') fields.keyboard = [
         { TEXT: 'Подтвердить', COMMAND: 'approve', COMMAND_PARAMS: effect.actionId },
         { TEXT: 'Отклонить', COMMAND: 'reject', COMMAND_PARAMS: effect.actionId }

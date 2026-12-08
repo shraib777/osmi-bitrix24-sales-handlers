@@ -48,3 +48,11 @@ Direct inspection of the latest five meetings confirmed all three fields: transc
 Tolk meetings are excluded from the generic OpenAI summarizer. OpenAI remains for other sources and subsequent business interpretation. Full transcript use is reserved for targeted verification or missing context. Importing native protocol tasks does not create B24 tasks: PM approval and project/identity reconciliation still apply. Hidden outputs are held; in-progress outputs are revisited. A metadata-only SQLite projection imports native outputs without loading transcript bodies. The historical scan also checks the latest page so new meetings do not wait for history backfill.
 
 Memory incident: unbounded sourceInbox body scans exhausted the original instance heap. The module was temporarily disabled to restore the primary service, then re-enabled after a metadata-only queue fix. A100MB backlog recovery passed in a64MB child-process heap. Existing source bodies were preserved.
+
+## Attendee-only meeting delivery (2026-12-08)
+
+The separate meeting bot supports /meetings and attendee-authorised /summary. Delivery uses ready Tolk protocol/highlights with complete split messages below the B24 limit. Before content leaves the server it rechecks the recording participant list, live employee status, identity by exact email/mobile or an explicit owner-confirmed account pair, and current native output visibility/content. Names alone grant no access. Mobile identifiers are persisted as keyed hashes, not plaintext numbers. One unavailable old profile does not block unrelated employees.
+
+Automatic delivery starts from an explicit activation timestamp; history is searchable by its actual attendees without unsolicited archive broadcasts. Message-part receipts freeze unknown results across restarts. These notifications do not create project tasks or mutate CRM. Verified external email delivery still depends on the approved sender adapter. Anonymous attendees have no automatic identity inference.
+
+Only the owner can issue /identity <Tolk key> <B24 user ID> in the working bot. Confirmed pairs remain bound to exact source/target account emails and active status. Two differing-email account pairs were explicitly approved by the owner in chat; configuration is applied through authentic private B24 owner commands.
