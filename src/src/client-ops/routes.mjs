@@ -11,6 +11,7 @@ import { materializeNativeMeetings } from './tolk-native.mjs';
 import { refreshMeetingIdentities, planMeetingDeliveries, pollMeetingBot, transportMeeting } from './meeting-delivery.mjs';
 import { GoogleMailSender } from './mail-sender.mjs';
 import { previewCRM, processCRM } from './crm-context.mjs';
+import { collectAvailability, processCalendarRequests } from './availability.mjs';
 
 function equal(a, b) { const x = Buffer.from(a || ''), y = Buffer.from(b || ''); return x.length === y.length && timingSafeEqual(x, y); }
 
@@ -62,6 +63,10 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
         for (const [source, health] of Object.entries(result)) store.put('sourceHealth', `${source}:${account}`, { source: `${source}:${account}`, ...health, checkedAt: new Date().toISOString() });
         res.json({ ok: true, result });
       } catch (error) { res.status(400).json({ ok: false, code: /^[A-Z_]+$/.test(error.message) ? error.message : 'GOOGLE_PROBE_FAILED' }); }
+    });
+    app.post('/client-ops/v1/google/availability',authorize,async(req,res)=>{
+      try{const account=String(req.body?.account||'').trim().toLowerCase();if(!googleRead||!store.get('googleAccount',account))throw Error('GOOGLE_ACCOUNT_NOT_CONNECTED');const result=await collectAvailability(googleRead,account,calendar);res.set('cache-control','no-store').json({ok:true,result});}
+      catch(error){res.status(400).json({ok:false,code:/^[A-Z_]+$/.test(error.message)?error.message:'CALENDAR_READ_FAILED'});}
     });
     app.post('/client-ops/v1/google/sender/probe', authorize, async (req, res) => {
       try {
@@ -121,6 +126,7 @@ export async function mountClientOpsSafely(app, { env = process.env, api: inject
           } catch { store.put('sourceHealth', 'meeting-bot', { source: 'meeting-bot', state: 'error', code: 'CHECK_MEETING_IDENTITIES_OR_ACCESS', checkedAt: new Date().toISOString() }); }
         }
         engine.tick();
+        if(live&&googleRead)await processCalendarRequests(engine,googleRead);
         if (live) await drainOutbox(engine, effect => effect.kind?.startsWith('meeting.') ? (meetingApi && tolkRead ? transportMeeting(store, meetingApi, tolkRead, effect, { salt: env.CLIENT_OPS_TOKEN_ENCRYPTION_KEY }) : Promise.reject(Object.assign(Error('MEETING_ADAPTER_NOT_CONNECTED'), { knownFailure: true, code: 'MEETING_ADAPTER_NOT_CONNECTED' }))) : api.transport(effect));
         if (live && googleRead) for (const account of store.list('googleAccount')) {
           const last = store.get('sourceHealth', 'gmail:' + account.id);

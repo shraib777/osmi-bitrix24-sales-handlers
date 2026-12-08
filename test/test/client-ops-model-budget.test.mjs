@@ -41,3 +41,9 @@ test('multiple calls in one batch use settled charges while preserving the origi
  const one=m.reservation('Документ');assert.equal((await processSources(s,m,{now,limit:2,dailyTokens:one+101})).processed,2);
  assert.equal(s.get('modelBudgetTotal','all').reserved,200);assert.equal(calls,2);
 });
+test('a configured budget increase rechecks the cap without bypassing billing backoff',async t=>{
+ const s=await setup(t);s.put('sourceInbox','a',{id:'a',source:'bitrix_documents',sourceVersion:'1',state:'pending_processing',data:{message:{text:'Документ'}}});
+ let calls=0;const m=new OpenAIAnalysis({apiKey:'test',fetchImpl:async()=>{calls++;return{ok:false,status:429,json:async()=>({error:{code:'credit_balance_exhausted'}})};}});
+ await processSources(s,m,{now,dailyTokens:1});assert.equal(calls,0);await processSources(s,m,{now:now+1000,dailyTokens:50000});assert.equal(calls,1);
+ await processSources(s,m,{now:now+2000,dailyTokens:100000});assert.equal(calls,1);
+});

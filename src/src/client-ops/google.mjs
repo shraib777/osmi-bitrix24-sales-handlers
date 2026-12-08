@@ -106,6 +106,10 @@ export class GoogleReadAPI {
     const q = new URLSearchParams({ timeMin, timeMax, singleEvents: 'true', maxResults: '250', orderBy: 'startTime' }); if (pageToken) q.set('pageToken', pageToken);
     return this.get(account, `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?${q}`);
   }
+  async freebusy(account,timeMin,timeMax){
+    const response=await this.fetch('https://www.googleapis.com/calendar/v3/freeBusy',{method:'POST',redirect:'error',headers:{authorization:`Bearer ${await this.oauth.accessToken(account)}`,'content-type':'application/json'},body:JSON.stringify({timeMin,timeMax,timeZone:'Europe/Moscow',items:[{id:'primary'}]}),signal:AbortSignal.timeout(20000)});
+    if(!response.ok)throw fail(response.status===401||response.status===403?'GOOGLE_ACCESS_REQUIRED':'GOOGLE_READ_FAILED');return response.json();
+  }
   file(account, fileId) { return this.get(account, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,modifiedTime,version,webViewLink,capabilities(canDownload)&supportsAllDrives=true`); }
 }
 

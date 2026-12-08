@@ -18,6 +18,12 @@ export function processBotEvent(engine, event, { botId, live = false, googleOAut
         if (actorId !== engine.ownerId) throw new Error('ONLY_OWNER_CAN_CONNECT_ACCOUNT');
         if (!googleOAuth) throw new Error('GOOGLE_CONFIGURATION_REQUIRED');
         message = `Подключение отдельного аккаунта Google для сервера (ссылка действует 10 минут):\n${googleOAuth.begin(actorId, args[0])}\nДоступ Codex не используется. Отправка клиентам этим действием не включается.`;
+      } else if (command === '/slots') {
+        if(actorId!==engine.ownerId)throw Error('CALENDAR_OWNER_MAPPING_REQUIRED');
+        const accounts=engine.store.list('googleAccount'),account=args[0]|| (accounts.length===1?accounts[0].id:null);
+        if(!account||!engine.store.get('googleAccount',account))throw Error('CONNECTED_CALENDAR_ACCOUNT_REQUIRED');
+        engine.store.put('calendarRequest',key,{id:key,actorId,account,state:'pending',requestedAt:engine.now()});
+        message='Проверяю календарь: пришлю все подходящие окна на неделю для встречи на60 минут, начиная минимум через день.';
       } else if (command === '/status') {
         if (actorId !== engine.ownerId) throw new Error('ONLY_OWNER_CAN_VIEW_SYSTEM_STATUS');
         const accounts = engine.store.list('googleAccount');

@@ -82,8 +82,8 @@ export function planCRMFields(deal,analysis,source,schema){
 export async function previewCRM(store,api,sourceId){
   const source=store.get('sourceInbox',sourceId),analysis=source?.analysisId&&store.get('sourceAnalysis',source.analysisId);
   if(!source||!analysis||analysis.sourceVersion!==source.sourceVersion)throw fail('CRM_ACCEPTED_ANALYSIS_REQUIRED');
+  if(!['sales_inquiry','project'].includes(analysis.value.category))return {state:'not_client_work',sourceId,category:analysis.value.category};
   if(analysis.version!==ANALYSIS_VERSION)return {state:'analysis_refresh_required',sourceId};
-  if(!['sales_inquiry','project'].includes(analysis.value.category))return {state:'not_client_work',sourceId};
   const context=await resolveMailDeal(store,api,source);
   if(context.state!=='bound')return {...context,sourceId};
   const schema=await api.call('crm.deal.fields',{}),plan=planCRMFields(context.deal,analysis,source,schema);

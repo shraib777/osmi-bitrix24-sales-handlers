@@ -38,6 +38,7 @@ test('operator status requires authentication and exposes no credentials', async
   assert.equal(data.googleAccounts, 0);
   assert.equal((await fetch(ops.base + '/client-ops/v1/google/probe', { method: 'POST' })).status, 403);
   assert.equal((await fetch(ops.base + '/client-ops/v1/google/sender/probe', { method: 'POST' })).status, 403);
+  assert.equal((await fetch(ops.base + '/client-ops/v1/google/availability', { method: 'POST' })).status, 403);
   const probe = await fetch(ops.base + '/client-ops/v1/google/probe', { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ account: 'stranger@osmi.example' }) });
   assert.equal(probe.status, 400);
   assert.equal((await probe.json()).code, 'GOOGLE_ACCOUNT_NOT_CONNECTED');
