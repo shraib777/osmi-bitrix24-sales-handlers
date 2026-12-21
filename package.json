@@ -7,7 +7,7 @@
     "start": "node src/server.mjs",
     "dev": "node --watch src/server.mjs",
     "test": "node --test",
-    "postinstall": "bash scripts/install-legal-converter.sh"
+    "postinstall": "node scripts/install-intake-rules.mjs && bash scripts/install-legal-converter.sh"
   },
   "dependencies": {
     "@napi-rs/canvas": "^0.1.80",
