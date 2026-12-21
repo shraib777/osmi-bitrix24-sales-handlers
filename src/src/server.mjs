@@ -3,6 +3,7 @@ import express from 'express';
 import { mountLinkedBilling } from './billing-app/routes.mjs';
 import { mountClientOpsSafely } from './client-ops/routes.mjs';
 import { startLegalArchiveSafely } from './legal-archive.mjs';
+import { mountLegalAstra } from './legal-astra.mjs';
 import { BitrixClient } from './bitrix.mjs';
 import {
   buildUpdateFields,
@@ -29,6 +30,7 @@ let pollerRunning = false;
 let scoringPollTimer;
 let scoringPollPromise;
 
+mountLegalAstra(app);
 app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
 
