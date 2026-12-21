@@ -85,23 +85,34 @@ export function mountLegalAstra(app, { env = process.env, fetchImpl = fetch, now
     busy = true;
     starts.push(time);
     try {
-      const upstream = await fetchImpl('https://api.openai.com/v1/responses', {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(150000),
-        headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' },
-        body: JSON.stringify(request)
-      });
-      if (!upstream.ok) {
-        const code = (await upstream.json().catch(() => null))?.error?.code;
-        const allowed = ['model_not_found','insufficient_quota','invalid_api_key','unsupported_value',
-          'unsupported_parameter','invalid_json_schema','rate_limit_exceeded','insufficient_permissions'];
-        return res.status(502).json({ error:'PROVIDER', status:upstream.status,
-          code:allowed.includes(code) ? code : 'unavailable' });
-      }
-      res.json(verified(req.body, await upstream.json()));
+      res.json(await callModel(req.body,request,key,fetchImpl));
     } catch (e) {
+      if(e?.message==='PROVIDER')return res.status(502).json({error:'PROVIDER',status:e.status,code:e.code});
       res.status(502).json({ error:e?.message === 'INVALID_RESPONSE' ? 'INVALID_RESPONSE' : 'UNAVAILABLE' });
     } finally { busy = false; }
   }, (err, _req, res, _next) => {
     res.status(err.status === 413 ? 413 : 400).json({ error:'INVALID_INPUT' });
   });
+}
+
+async function callModel(context,request,key,fetchImpl){
+  const upstream = await fetchImpl('https://api.openai.com/v1/responses', {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(150000),
+    headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' },
+    body: JSON.stringify(request)
+  });
+  if (!upstream.ok) {
+    const code = (await upstream.json().catch(() => null))?.error?.code;
+    const allowed = ['model_not_found','insufficient_quota','invalid_api_key','unsupported_value',
+      'unsupported_parameter','invalid_json_schema','rate_limit_exceeded','insufficient_permissions'];
+    throw Object.assign(new Error('PROVIDER'), { status:upstream.status,
+      code:allowed.includes(code) ? code : 'unavailable' });
+  }
+  return verified(context, await upstream.json());
+}
+
+export function extractForIntake(context, {env=process.env,fetchImpl=fetch}={}){
+  const key=env.LEGAL_OPENAI_API_KEY?.trim();
+  if(!key) fail('MISSING_KEY');
+  return callModel(context,requestFor(context),key,fetchImpl);
 }

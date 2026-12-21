@@ -87,3 +87,21 @@ export async function annotateClientDocx(baseBytes,clientBytes,{now=new Date().t
  let settings=clientZip.file('word/settings.xml');if(!settings)throw new ReviewError('DOCX_SETTINGS_MISSING');const s=parse((await readEntry(settings)).toString());const root=s.elements.find(n=>n.name==='w:settings');if(!root)throw new ReviewError('UNSUPPORTED_WORD_NAMESPACE');root.elements??=[];const track=descendants(s,'w:trackRevisions')[0];if(track){track.attributes={...(track.attributes||{}),'w:val':'true'};}else root.elements.push(el('w:trackRevisions',[],{'w:val':'true'}));clientZip.file('word/settings.xml',xml.js2xml(s,{compact:false}),{date:settings.date});
  const bytes=await clientZip.generateAsync({type:'nodebuffer',compression:'DEFLATE',compressionOptions:{level:6}});return{bytes,changes,report:{schema:1,baselineSha256:hash(baseBytes),clientSha256:hash(clientBytes),outputSha256:hash(bytes),author:AUTHOR,existingRevisionsRetained:allOldRevisions.length,newChangeGroups:changes.length,coverage:'text changes in paragraphs, matching table structure and matching document parts; formatting-only changes require lawyer review'}};
 }
+
+// Use the same accepted-text projection and bounded XML reader as redlining.
+export async function intakeWordText(bytes){
+ const zip=await load(bytes),parts=['word/document.xml',...Object.keys(zip.files).filter(k=>/^word\/(?:header\d+|footer\d+|footnotes|endnotes)\.xml$/.test(k))];
+ if(parts.length>40)throw new ReviewError('DOCX_COMPLEXITY_LIMIT');
+ const out=[];let total=0;
+ for(const key of parts){
+   const body=await readEntry(zip.file(key));
+   total+=body.length;
+   if(total>LIMIT)throw new ReviewError('DOCX_COMPLEXITY_LIMIT');
+   const doc=parse(body.toString('utf8'));
+   if(descendants(doc,'w:altChunk').length)throw new ReviewError('UNSUPPORTED_CONTENT');
+   const lines=visibleTextIgnoringDeletedParagraphs(doc).map(s=>s.trim()).filter(Boolean);
+   if(key==='word/document.xml'&&!lines.length)throw new ReviewError('NO_TEXT');
+   out.push(...lines);
+ }
+ return out.join('\n');
+}

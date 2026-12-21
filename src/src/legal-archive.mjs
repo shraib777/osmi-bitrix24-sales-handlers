@@ -1,5 +1,6 @@
 import {ArchiveRequestQueue,ArchiveReadScope} from './legal-archive-io.mjs';
 import {buildErrorMessage,safeErrorOperation,safeErrorCause,classifyBitrixFailure} from './legal-error-message.mjs';
+import {LegalIntake,loadRules,receiptStore} from './legal-intake.mjs';
 import {LegalControlWatcher} from './legal-control-watch.mjs';
 import {LegalEmailWorker,createSmtpEmailTransport,cancellationRequested} from './legal-email.mjs';
 import {LegalPreparationWorker,LegalConversationNotifications,packagePrepared} from './legal-preparation-worker.mjs';
@@ -9,7 +10,7 @@ import { LegalClientReview, ClientReviewError } from './legal-client-review.mjs'
 import { buildRoleSummary } from './legal-role-summary.mjs';
 
 // Only development RPA57. Email has its own explicit activation flag;
-// human approvals remain native. No public archive endpoints or generation AI.
+// human approvals remain native. Legal intake is independently gated and cannot approve a document.
 export const TYPE_ID = 57;
 export const P = 'UF_RPA_57_';
 const MAX_BYTES = 20 * 1024 * 1024;
@@ -803,7 +804,27 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
   let stopped = false, timer, running, priorityTimer, priorityRunning, controlTimer, controlRunning, verified=false;
   const locks=new Map(),urgentItems=new Set();
   const locked=async(id,fn)=>{const key=String(id),next=(locks.get(key)||Promise.resolve()).catch(()=>{}).then(fn);locks.set(key,next);try{return await next;}finally{if(locks.get(key)===next)locks.delete(key);}};
-  const log = fields => logger(JSON.stringify({ ...fields, component: 'legal_archive', aiEnabled: false }));
+  const intakeEnabled=env.LEGAL_INTAKE_ENABLED==='true';
+  const log = fields => logger(JSON.stringify({ ...fields, component: 'legal_archive', aiEnabled:intakeEnabled }));
+  let intake,intakeRunning,intakeTimer;
+  const intakeTick=()=>{
+    if(stopped)return;
+    const work=async()=>{
+      if(!verified)return;
+      if(!intake){
+        const minId=Number(env.LEGAL_INTAKE_MIN_ID);
+        if(!Number.isSafeInteger(minId)||minId<1||!env.LEGAL_OPENAI_API_KEY||!cancellationEnabled)throw Error('Configuration');
+        const rules=await loadRules();
+        intake=new LegalIntake({api,controls,lease,rules,receipts:receiptStore('/var/data/legal-intake'),
+          minId,allowed:allow,log,stopped:()=>stopped});
+        log({event:'intake_ready'});
+      }
+      await intake.poll();
+    };
+    intakeRunning=(api.withPriority?api.withPriority(0,work):work())
+      .catch(()=>log({event:'intake_poll_unavailable'}))
+      .finally(()=>{if(!stopped){intakeTimer=setTimeout(intakeTick,12000);intakeTimer.unref?.();}});
+  };
   const report=async(itemId,error)=>{
     const latest=await api.getItem(itemId);if([315,317].includes(Number(latest.stageId)))return;
     log({event:'item_error',itemId,code:error instanceof ArchiveError||error instanceof ClientReviewError?error.code:'UNEXPECTED_ERROR',operation:safeErrorOperation(error?.operation),causeKind:safeErrorCause(error?.causeKind)});
@@ -893,12 +914,14 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
       .finally(() => { if (!stopped) { timer = setTimeout(tick, pollMs); timer.unref?.(); } });
   };
   const controlTick=()=>{if(stopped)return;controlRunning=(async()=>{if(verified)await (controlApi.withPriority?controlApi.withPriority(-20,()=>watcher.poll()):watcher.poll());})().catch(e=>log({event:'control_poll_error',code:e instanceof ArchiveError?e.code:'UNEXPECTED_ERROR'})).finally(()=>{if(!stopped){controlTimer=setTimeout(controlTick,10000);controlTimer.unref?.();}});};
+  if(intakeEnabled){intakeTimer=setTimeout(intakeTick,6000);intakeTimer.unref?.();}
   if(watcher){controlTimer=setTimeout(controlTick,3000);controlTimer.unref?.();}
   timer = setTimeout(tick, 1000); timer.unref?.();
   if(handoff||review){priorityTimer=setTimeout(priorityTick,2000);priorityTimer.unref?.();}
   return { enabled: true, async stop() {
-    stopped = true; clearTimeout(timer);clearTimeout(priorityTimer);clearTimeout(controlTimer);
+    stopped = true; clearTimeout(intakeTimer);clearTimeout(timer);clearTimeout(priorityTimer);clearTimeout(controlTimer);
     await Promise.allSettled([running,priorityRunning,controlRunning]);
+    // In-flight model responses check stopped before every write. Do not block lease release on inference.
     await lease.release().catch(() => {});
   } };
 }
