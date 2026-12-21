@@ -15,6 +15,8 @@ const rules={
  fromRpa:(i,extra)=>({task:i[P+'REQUEST_TEXT'],extra}),
  analyze:()=>({title:'NDA',stops:[],checks:['Проверить стороны'],questions:[{key:'purpose',text:'Цель?'},{key:'duration',text:'Какой срок?'}]}),
  extractionRequest:x=>({context:{...x,sources:[{id:"request",text:x.task}],fields:{purpose:'Цель'}}}),
+ reviewEvidence:(r,req,rows)=>({rows,labels:req.context.fields,checks:r.checks,stops:r.stops,
+   questions:r.questions.filter(q=>!rows.some(o=>o.field===q.key)).map(q=>q.text)}),
  verifyExtraction:(_,r)=>r.observations
 };
 function setup(extra={}){
@@ -100,4 +102,31 @@ test('isolated DOCX reads tables, excludes removed text, PDF reads a text layer'
  const pdf=await PDFDocument.create(),p=pdf.addPage();p.drawText('New Example',{font:await pdf.embedFont(StandardFonts.Helvetica)});
  assert.match((await readAttachment(Buffer.from(await pdf.save()))).text,/New Example/);
  await assert.rejects(readAttachment(Buffer.from('arbitrary input')));
+});
+
+test('render preserves reviewer decisions and source qualification on an extracted field',async()=>{
+ const {state,worker}=setup({rules:{...rules,reviewEvidence:(_r,_req,rows)=>({
+   labels:{purpose:'Цель'},rows:rows.map(o=>({...o,proposed:true,status:'предложение'})),
+   checks:['Проверить оригинал'],stops:['Есть расхождение'],questions:['Цель?']
+ })}});
+ await worker.poll();
+ const body=state.item[output];
+ for(const value of ['Цель — Sample (задание · предложение)','Проверить оригинал','Есть расхождение','Цель?'])assert.ok(body.includes(value));
+ assert.equal(state.item.stageId,313);
+ assert.equal(state.writes.length,2);
+});
+
+test('never write a partial analysis when review fails',async()=>{
+ const {state,worker}=setup({rules:{...rules,reviewEvidence(){throw Error('review failed')}}});
+ await worker.poll();
+ assert.equal(state.writes.length,0);assert.equal(state.item.stageId,311);
+});
+test('oversize evidence cannot hide a review warning or an unresolved question',async()=>{
+ const {state,worker}=setup({rules:{...rules,reviewEvidence:()=>({
+  labels:{purpose:'Цель'},rows:Array.from({length:90},(_,i)=>({field:'purpose',source:'request',value:String(i)+'x'.repeat(310)})),
+  checks:['Важное условие'],stops:['Сверить версии'],questions:['Что меняется?']
+ })}});
+ await worker.poll();const card=state.item[output];
+ assert.ok(card.length<=14500);
+ for(const text of ['Сверить версии','Что меняется?','Важное условие','Показана часть разбора'])assert.ok(card.includes(text));
 });
