@@ -28,9 +28,10 @@ export function eligible(item,minId=1){
 }
 
 export async function loadRules(){
- const [agent,extraction,policy]=await Promise.all([
-   import('../../.intake-rules/agent.mjs'),import('../../.intake-rules/extraction.mjs'),import('../../.intake-rules/policy.mjs')]);
- return {...agent,...extraction,labels:policy.labels,profiles:policy.profiles};
+ const {intakeRules}=await import('../../.intake-rules/legal-review-bind.mjs');
+ const rules=intakeRules();
+ if(typeof rules.reviewEvidence!=='function')throw Error('Missing intake review rules');
+ return rules;
 }
 
 // Only input digests, attempt counters and delivery receipts persist here.
@@ -47,29 +48,28 @@ export function receiptStore(dir){
  };
 }
 
-function render(r,request,found,files,warnings){
+function render(r,request,found,files,warnings,rules){
+ const reviewData=rules.reviewEvidence(r,request,found,rules);
+ const {labels,questions,stops,checks}=reviewData;
  const evidence=[],seen=new Set();
- for(const o of found){
+ for(const o of reviewData.rows){
    const id=o.source, index=Number(id.split('-')[1]);
    const where=id==='request'?'задание':id.startsWith('manager-')?'ответ менеджера '+(index+1):
      'файл '+(index+1)+' · '+clip(clean(files[index]?.name),75);
-   const line=clean(request.context.fields[o.field])+' — '+clip(clean(o.value),320)+' ('+where+')';
+   const tag=o.historical||o.proposed||o.uncertain||o.rev?' · '+o.status:'';
+   const line=clean(labels[o.field])+' — '+clip(clean(o.value),320)+' ('+where+tag+')';
    if(!seen.has(line)){evidence.push(line);seen.add(line)}
  }
- const questions=r.questions.filter(q=>!found.some(o=>o.field===q.key)).map(q=>q.text).filter(Boolean);
- const conflicts=[];
- for(const k of new Set(found.map(o=>o.field))){
-   const values=new Set(found.filter(o=>o.field===k).map(o=>clean(o.value).toLowerCase()));
-   if(values.size>1)conflicts.push('Сверить разные значения поля «'+request.context.fields[k]+'».');
- }
  const section=(name,lines)=>lines.length?'\n\n'+name+'\n'+[...new Set(lines)].map(s=>'• '+clean(s)).join('\n'):'';
- const body='Предварительный разбор · '+clean(r.title)+'\n'+review+
-    section('Ограничения проверки',warnings)+
-    section('Сверить прежде всего',[...conflicts,...r.stops])+
-    section('Сведения из заявки и документов',evidence.length?evidence:['Однозначные значения не найдены.'])+
-    section('Возможные уточнения после сверки с оригиналами',questions)+
-    section('Проверить юристу',r.checks);
- return body.length<=14500?body:body.slice(0,14350)+'\n\nПоказана часть разбора. Проверьте исходные материалы полностью.';
+ const intro='Предварительный разбор · '+clean(r.title)+'\n'+review+
+    section('Ограничения проверки',warnings)+section('Сверить прежде всего',stops);
+ const gap=section('Возможные уточнения после сверки с оригиналами',questions);
+ const reviewChecks=section('Проверить юристу',checks);
+ const facts=section('Сведения из заявки и документов',evidence.length?evidence:['Однозначные значения не найдены.']);
+ const body=intro+facts+gap+reviewChecks;
+ if(body.length<=14500)return body;
+ // Long evidence lists must not push review warnings and questions out of the field.
+ return clip(intro+gap+reviewChecks+facts,14350)+'\n\nПоказана часть разбора. Проверьте исходные материалы полностью.';
 }
 
 function inputKey(item,feed){
@@ -132,7 +132,7 @@ export class LegalIntake {
   if(!await this.current(first))return;
   const answer=await this.infer(request.context);
   const observations=this.rules.verifyExtraction(request,answer.result);
-  return render(r,request,observations,documents,warnings);
+  return render(r,request,observations,documents,warnings,this.rules);
  }
  async deliver(first,body){
   const id=first.item.id;
