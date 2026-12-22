@@ -57,6 +57,17 @@ test('RPA hides the raw marker in textDescription when the integration also crea
  assert.equal(s.calls,2);assert.equal(s.messages.length,1);assert.deepEqual(s.moves,[587]);
  assert.doesNotMatch(s.x[output],/Менеджеру нужно дополнить/);
 });
+test('the actual RPA review button reports task_complete even with an empty response',async()=>{
+ const s=lab();await s.run();
+ for(let i=0;i<2;i++){
+  s.answer();const event=s.rows.at(-1);
+  event.action='task_complete';event.data.task={ACTIVITY:'RpaReviewActivity',USER_ID:'99'};
+  s.rows.push({...structuredClone(event),id:event.id+1,action:'fields_change'});
+  await s.run();await s.run();
+ }
+ assert.deepEqual(s.moves,[587,587,313]);assert.equal(s.calls,3);
+ assert.equal(s.messages.length,2);assert.match(s.x[output],/двух ответов/);
+});
 test('two empty confirmations do not count as answers and cause legal review',async()=>{
  const s=lab();await s.run();s.answer();await s.run();s.answer();await s.run();
  assert.deepEqual(s.moves,[587,587,313]);assert.match(s.x[output],/двух ответов/);assert.equal(s.messages.length,2);

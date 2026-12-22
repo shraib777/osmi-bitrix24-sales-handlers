@@ -120,7 +120,8 @@ export class LegalIntake {
   if(rows.some(r=>Number(r.typeId)!==57||Number(r.itemId)!==Number(id))||cancellationRequested(item,rows))return;
   const feed=managerFeed(item,rows);
   const returned=this.clarify&&Number(item.stageId)===311?rows.reduce((last,e)=>
-   e.action==='stage_change'&&Number(e.data?.stageFrom?.id)===587&&Number(e.data?.stageTo?.id)===311?
+   (e.action==='stage_change'||e.action==='task_complete')&&
+   Number(e.data?.stageFrom?.id)===587&&Number(e.data?.stageTo?.id)===311?
     Math.max(last,Number(e.id)||0):last,0):0;
   return {item,feed,returned,key:inputKey(item,feed)};
  }
