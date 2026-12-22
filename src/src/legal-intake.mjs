@@ -80,6 +80,9 @@ function inputKey(item,feed){
 }
 function managerFeed(item,rows){
  return rows.filter(r=>r.action==='comment'&&Number(r.userId)===Number(item.createdBy))
+   // RPA strips bracketed annotations in textDescription. The integration
+   // may be the test item's author, so exclude its raw comments first.
+   .filter(r=>!/\[legal-[^\]]+\]/i.test(String(r.description??'')))
    .sort((a,b)=>Number(a.id)-Number(b.id))
    .map(r=>({authorId:Number(r.userId),text:String(r.textDescription??r.description??'').trim()}))
    .filter(r=>r.text&&!/\[legal-[^\]]+\]/i.test(r.text));

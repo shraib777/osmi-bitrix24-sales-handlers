@@ -49,6 +49,14 @@ test('cancellation and conversation watcher also reads the new manager stage',as
  await new LegalControlWatcher(api,{acquire:async()=>true},{controls}).poll();
  assert.deepEqual(ids,[77]);
 });
+test('RPA hides the raw marker in textDescription when the integration also created the test item',async()=>{
+ const s=lab();s.x.createdBy=1;s.x[P+'PROCESS_STATUS']='TEST_ONLY';
+ s.onComment=()=>{s.rows.at(-1).textDescription=s.messages.at(-1)};
+ await s.run();assert.deepEqual(s.moves,[587]);assert.equal(s.calls,1);
+ s.answer('purpose info pd',1);await s.run();await s.run();
+ assert.equal(s.calls,2);assert.equal(s.messages.length,1);assert.deepEqual(s.moves,[587]);
+ assert.doesNotMatch(s.x[output],/Менеджеру нужно дополнить/);
+});
 test('two empty confirmations do not count as answers and cause legal review',async()=>{
  const s=lab();await s.run();s.answer();await s.run();s.answer();await s.run();
  assert.deepEqual(s.moves,[587,587,313]);assert.match(s.x[output],/двух ответов/);assert.equal(s.messages.length,2);
