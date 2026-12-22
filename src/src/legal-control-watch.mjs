@@ -1,4 +1,4 @@
-const ACTIVE=[309,311,313,319,321,323,325,327,329,331,333,335,337,339,341,343,345];
+const ACTIVE=[309,311,587,313,319,321,323,325,327,329,331,333,335,337,339,341,343,345];
 // Separate REST queue: comments/cancellation never queue behind file conversion
 // or the historical document archive sweep. Only active RPA57 items are read.
 export class LegalControlWatcher{

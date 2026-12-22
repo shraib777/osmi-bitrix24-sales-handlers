@@ -6,6 +6,7 @@ import {cancellationRequested} from './legal-email.mjs';
 import {extractForIntake} from './legal-astra.mjs';
 import {draftField,fileId,unavailable,digest,scopeObservations,contactSheet} from './legal-word.mjs';
 import {readAttachment} from './legal-intake-files.mjs';
+import {scopedRules,managerQuestions,questionText,roundFor} from './legal-clarification.mjs';
 
 export const output=P+'AI_ANALYSIS';
 const routes=new Set([2401,2403,2405,2407,2409,2411,2413]);
@@ -85,8 +86,10 @@ function managerFeed(item,rows){
 }
 export class LegalIntake {
  constructor({api,controls,lease,rules,drafts,receipts,captureReview,infer=extractForIntake,parse=readAttachment,now=Date.now,
-              allowed=new Set(),minId=1,log=()=>{},stopped=()=>false}){
+              allowed=new Set(),minId=1,log=()=>{},stopped=()=>false,clarify=false}){
   Object.assign(this,{api,controls,lease,rules,drafts,receipts,captureReview,infer,parse,now,allowed,minId,log,stopped});
+  this.clarify=clarify;
+  if(clarify)this.rules=scopedRules(rules);
   this.pending=new Map();
   this.paired=new Map();
  }
@@ -113,11 +116,14 @@ export class LegalIntake {
   const rows=await this.controls.timeline(id);
   if(rows.some(r=>Number(r.typeId)!==57||Number(r.itemId)!==Number(id))||cancellationRequested(item,rows))return;
   const feed=managerFeed(item,rows);
-  return {item,feed,key:inputKey(item,feed)};
+  const returned=this.clarify&&Number(item.stageId)===311?rows.reduce((last,e)=>
+   e.action==='stage_change'&&Number(e.data?.stageFrom?.id)===587&&Number(e.data?.stageTo?.id)===311?
+    Math.max(last,Number(e.id)||0):last,0):0;
+  return {item,feed,returned,key:inputKey(item,feed)};
  }
  async current(first){
   const latest=await this.snapshot(first.item.id);
-  return latest&&first.key===latest.key&&Number(first.item.stageId)===Number(latest.item.stageId)&&
+  return latest&&first.key===latest.key&&first.returned===latest.returned&&Number(first.item.stageId)===Number(latest.item.stageId)&&
     fileId(first.item)===fileId(latest.item)&&cardText(first.item[output])===cardText(latest.item[output])?latest:null;
  }
  async analyze(first){
@@ -142,7 +148,10 @@ export class LegalIntake {
   // The existing preview rules refer to the preparation step as 313.
   const x=this.rules.fromRpa({...item,stageId:313},{feed,documents});
   const r=this.rules.analyze(x),request=this.rules.extractionRequest(x);
-  if(!request)return [review,r.brief,...r.stops,...r.questions.map(q=>q.text)].filter(Boolean).map(clean).join('\n');
+  if(!request){
+   const body=[review,r.brief,...r.stops,...r.questions.map(q=>q.text)].filter(Boolean).map(clean).join('\n');
+   return {body,missing:this.clarify&&r.questions.some(q=>q.key==='kind')&&!r.stops.length?['kind']:[]};
+  }
   if(request.context.sources.length>40||request.context.sources.some(s=>s.text.length>120000)||
     request.context.sources.reduce((n,s)=>n+s.text.length,0)>140000)
     return 'Объём источников превышает лимит разбора. Проверьте исходные материалы целиком.';
@@ -154,7 +163,8 @@ export class LegalIntake {
   const reviewed=this.rules.reviewEvidence(target,request,observations,this.rules);
   if(sheet)reviewed.checks.push('Реквизиты взяты из отдельной карточки контрагента. Сверьте банк, адрес и полномочия подписанта по оригиналу.');
   const body=render(target,request,observations,documents,warnings,this.rules,reviewed);
-  if(!this.drafts)return body;
+  const missing=this.clarify&&Number(item.stageId)===311?managerQuestions(sheet?.input||x,target,reviewed,this.rules,warnings):[];
+  if(!this.drafts||missing.length)return {body,missing};
   let draft;
   try{
    draft=await this.drafts.make(first,sheet?.input||x,target,reviewed,this.rules,warnings);
@@ -181,6 +191,32 @@ export class LegalIntake {
  async handoff(first){
   // Native preparation tasks are created by the stage, never duplicated here.
   if(Number(first.item.stageId)!==311)return;
+  if(this.clarify){
+   const record=await this.receipts.get(first.item.id);
+   if(record?.key!==first.key||record.result!==hash(cardText(first.item[output])))return;
+   const pending=record.wait;
+   if(pending){
+    if(first.returned!==pending.returned||!await this.current(first)||this.stopped())return;
+    const id=first.item.id,stage=(await this.api.call('rpa.stage.get',{id:587})).result.stage;
+    const task=stage?.tasks?.[0];
+    if(Number(stage?.id)!==587||Number(stage.typeId)!==57||stage.code!=='manager_clarify_ai'||
+       stage.tasks?.length!==1||task.robotType!=='RpaReviewActivity'||task.users?.length!==1||
+       task.users[0].id!=='{{Кем создан}}'||task.title!=='Менеджер: дополнить заявку для AI'||
+       !stage.possibleNextStages.map(Number).includes(311))throw Error('WRONG_CLARIFICATION_ROUTE');
+    const marker='[legal-ask:'+id+':'+pending.round+':'+first.key.slice(0,12)+']';
+    const ask='Для подготовки документа нужно уточнить данные.\n'+questionText(pending.keys)+
+      '\nОтветьте в ленте и сохраните нужные файлы в карточке. Затем нажмите «Данные дополнены».';
+    if(!await this.current(first)||this.stopped())return;
+    await this.controls.commentOnce(id,marker,ask);
+    await this.lease.assert();
+    if(!await this.current(first)||this.stopped())return;
+    try{await this.api.updateItem(id,{stageId:587})}catch{
+     if(Number((await this.api.getItem(id)).stageId)!==587)throw Error('CLARIFICATION_UNCONFIRMED');
+    }
+    this.log({event:'intake_waiting_manager',itemId:id,round:pending.round,count:pending.keys.length});
+    return;
+   }
+  }
   if(Number(first.item.createdBy)===1&&(first.item[P+'PROCESS_STATUS']==='TEST_ONLY'||
      (String(first.item[P+'NAME']).startsWith('ТЕСТ AI 57 ·')&&first.item[P+'CLIENT_EMAIL']==='intake@example.test')))return;
   await this.lease.assert();
@@ -198,7 +234,8 @@ export class LegalIntake {
   const first=await this.snapshot(id,true);
   if(!first)return;
   const record=await this.receipts.get(id);
-  let state=record?.key===first.key?record:{key:first.key,attempt:0};
+  const reply=this.clarify&&record?.wait&&first.returned>record.wait.returned;
+  let state=record?.key===first.key&&!reply?record:{key:first.key,attempt:0,previous:record?.wait||record?.previous};
   const existing=cardText(first.item[output]);
   const visible=fileId(first.item);
   // A successful update can outlive the HTTP response. Confirm the exact
@@ -231,24 +268,33 @@ export class LegalIntake {
     // Do not overwrite a manual correction.
     this.log({event:'intake_manual_edit',itemId:id});return;
   }
-  if((existing||visible)&&record?.key!==first.key&&existing!==stale){
+  if((existing||visible)&&(record?.key!==first.key||reply)&&existing!==stale){
     if(!await this.deliver(first,stale))return;
     first.item[output]=stale;
   }
   const attempt=state.attempt+1;
-  await this.receipts.put(id,{key:first.key,attempt,retryAt:this.now()+210000});
-  let body,draft;
+  await this.receipts.put(id,{key:first.key,attempt,retryAt:this.now()+210000,previous:state.previous});
+  let body,draft,missing;
   try{
     const answer=attempt>3?failed:await this.analyze(first);
-    if(answer&&typeof answer==='object')({body,draft}=answer);
+    if(answer&&typeof answer==='object')({body,draft,missing}=answer);
     else body=answer;
     if(!body)return;
   }catch(e){
     this.log({event:'intake_retry',itemId:id,attempt,reason:['INVALID_RESPONSE','PROVIDER','INVALID_INPUT'].includes(e.message)?e.message:'PROCESSING'});
-    if(attempt<3){await this.receipts.put(id,{key:first.key,attempt,retryAt:this.now()+(attempt===1?60000:300000)});return}
+    if(attempt<3){await this.receipts.put(id,{key:first.key,attempt,previous:state.previous,retryAt:this.now()+(attempt===1?60000:300000)});return}
     body=failed;
   }
-  const saved={key:first.key,attempt,result:hash(cardText(body))};
+  let wait;
+  if(this.clarify&&Number(first.item.stageId)===311&&missing?.length&&!draft){
+   const next=roundFor(state.previous,missing,first.key);
+   const stop=next.stalls>=2;
+   if(!stop)wait={...next,returned:first.returned};
+   const lead=stop?'После двух ответов без уточнения фактов вопрос передан юристу. Открытые вопросы':
+       'Менеджеру нужно дополнить заявку';
+   body=clip(lead+'\n'+questionText(missing)+'\n\n'+body,14500);
+  }
+  const saved={key:first.key,attempt,result:hash(cardText(body)),...(wait?{wait}:{})};
   if(!await this.current(first))return;
   if(draft)saved.pending=draft.staged;
   await this.receipts.put(id,saved);
