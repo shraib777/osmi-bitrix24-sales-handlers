@@ -847,7 +847,7 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
         const drafts=env.LEGAL_WORD_DISABLED==='true'?null:new ReviewDrafts(store,lease,ndaValue);
         const captureReview=(item,input)=>locked(item.id,()=>archiver.captureReview(item,input));
         intake=new LegalIntake({api,controls,lease,rules,drafts,captureReview,receipts:receiptStore('/var/data/legal-intake'),
-          minId,allowed:allow,log,stopped:()=>stopped});
+          minId,allowed:allow,log,stopped:()=>stopped,clarify:env.LEGAL_CLARIFICATION_DISABLED!=='true'});
         log({event:'intake_ready'});
       }
       await intake.poll();
