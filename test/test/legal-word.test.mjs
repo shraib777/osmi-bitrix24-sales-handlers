@@ -20,7 +20,7 @@ function setup(){
  const config={api,lease,drafts,rules,controls:{timeline:async()=>structuredClone(rows)},infer:async()=>({result:{}}),
   receipts:{get:async id=>structuredClone(map.get(id)),put:async(id,r)=>map.set(id,structuredClone(r))}};
  const process=()=>new LegalIntake(config).process(api.item.id);
- return {api,store,lease,map,drafts,process,rows};
+ return {api,store,lease,map,drafts,process,rows,config};
 }
 test('draft is separate from approved files, checked after timeout and paired on subsequent review',async()=>{
  const {api,store,lease,map,process}=setup();
@@ -96,4 +96,37 @@ test('do not confuse ownership of the platform with assignment of project result
  const row={verifiedQuote:true,source:'request',field:'rights',quote:'Платформа: '+platform,value:platform};
  const obs=scopeObservations({profile:'work',facts:{platform}},[row,{...row,quote:'Права на платформу переходят заказчику'},{...row,source:'file-0'}]);
  assert.deepEqual(obs.map(o=>o.field),['platform','rights','rights']);
+});
+test('intake pairs a review before the archive pass without changing the RPA item',async()=>{
+ const {api,store,lease,config,process}=setup();await process();
+ const archive=new LegalArchiver(api,store,lease);
+ const worker=new LegalIntake({...config,captureReview:(item,input)=>archive.captureReview(item,input),infer:async()=>assert.fail()});
+ const review=api.attach('LEGAL_PROJECT','first revision');
+ const before=structuredClone(api.item);await worker.process(51);assert.deepEqual(api.item,before);
+ const pairName='pair-'+api.item[draftField].id+'-'+review+'.json';
+ assert.ok([...api.disk.values()].find(f=>f.NAME===pairName));
+ const calls=api.calls.length;await worker.process(51);assert.equal(api.calls.length,calls);
+ await archive.process(api.item);assert.equal([...api.disk.values()].filter(f=>f.NAME===pairName).length,1);
+ api.attach('LEGAL_PROJECT','second revision');await worker.process(51);
+ assert.equal([...api.disk.values()].filter(f=>f.NAME.startsWith('pair-')).length,2);
+});
+test('a different author context, cancellation or replacement prevents premature pairing',async()=>{
+ for(const kind of ['input','cancel','replacement','comment']){
+  const {api,store,lease,config,process,rows}=setup();await process();
+  const archive=new LegalArchiver(api,store,lease);api.attach('LEGAL_PROJECT','test');
+  if(kind==='cancel')api.item[P+'CANCELLED_COMMAND_ID']=1;
+  if(kind==='input')api.item[P+'REQUEST_TEXT']='Changed';
+  if(kind==='comment')rows.push({action:'comment',typeId:57,itemId:51,userId:7,id:2,textDescription:'more info'});
+  if(kind==='replacement')api.onDownload=()=>api.attach('LEGAL_PROJECT','later');
+  await new LegalIntake({...config,captureReview:(i,k)=>archive.captureReview(i,k)}).process(51);
+  assert.ok(![...api.disk.values()].some(f=>f.NAME.startsWith('pair-')));
+ }
+});
+test('attachment rejection retains the completed report and never resubmits the file',async()=>{
+ const {api,process}=setup(),update=api.updateItem.bind(api);
+ let fileAttempts=0;
+ api.updateItem=async(id,fields)=>{if(fields[draftField]){fileAttempts++;throw Error('bad extension')}return update(id,fields)};
+ await process();await process();
+ assert.equal(fileAttempts,1);assert.equal(api.item.stageId,313);assert(!api.item[draftField]);
+ assert.match(api.item[output],/вручную/);assert.match(api.item[output],/Предварительный разбор/);
 });

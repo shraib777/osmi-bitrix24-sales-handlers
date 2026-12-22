@@ -84,15 +84,32 @@ function managerFeed(item,rows){
    .filter(r=>r.text&&!/\[legal-[^\]]+\]/i.test(r.text));
 }
 export class LegalIntake {
- constructor({api,controls,lease,rules,drafts,receipts,infer=extractForIntake,parse=readAttachment,now=Date.now,
+ constructor({api,controls,lease,rules,drafts,receipts,captureReview,infer=extractForIntake,parse=readAttachment,now=Date.now,
               allowed=new Set(),minId=1,log=()=>{},stopped=()=>false}){
-  Object.assign(this,{api,controls,lease,rules,drafts,receipts,infer,parse,now,allowed,minId,log,stopped});
+  Object.assign(this,{api,controls,lease,rules,drafts,receipts,captureReview,infer,parse,now,allowed,minId,log,stopped});
   this.pending=new Map();
+  this.paired=new Map();
  }
- async snapshot(id){
+ async snapshot(id,observeReview=false){
   if(this.stopped()||(this.allowed.size&&!this.allowed.has(String(id))))return;
   const item=await this.api.getItem(id);
-  if(String(item?.id)!==String(id)||!eligible(item,this.minId))return;
+  if(String(item?.id)!==String(id))return;
+  if(!eligible(item,this.minId)){
+   if(observeReview&&this.captureReview&&Number(item.typeId)===57&&Number(id)>=this.minId&&
+      [311,313].includes(Number(item.stageId))&&routes.has(Number(item[P+'DOCUMENT_TYPE']))&&
+      fileId(item)&&refs(item[P+'LEGAL_PROJECT']).length===1&&!Number(item[P+'CANCELLED_COMMAND_ID'])){
+    const key=hash([fileId(item),refs(item[P+'LEGAL_PROJECT'])[0].id,inputKey(item,[])]);
+    if(this.paired.get(String(id))===key)return;
+    const rows=await this.controls.timeline(id);
+    if(rows.some(r=>Number(r.typeId)!==57||Number(r.itemId)!==Number(id))||cancellationRequested(item,rows)||this.stopped())return;
+    if(await this.captureReview(item,inputKey(item,managerFeed(item,rows)))){
+     if(this.paired.size>=500)this.paired.clear();
+     this.paired.set(String(id),key);
+     this.log({event:'review_pair_verified',itemId:id});
+    }
+   }
+   return;
+  }
   const rows=await this.controls.timeline(id);
   if(rows.some(r=>Number(r.typeId)!==57||Number(r.itemId)!==Number(id))||cancellationRequested(item,rows))return;
   const feed=managerFeed(item,rows);
@@ -178,7 +195,7 @@ export class LegalIntake {
   this.pending.set(key,p);return p;
  }
  async run(id){
-  const first=await this.snapshot(id);
+  const first=await this.snapshot(id,true);
   if(!first)return;
   const record=await this.receipts.get(id);
   let state=record?.key===first.key?record:{key:first.key,attempt:0};
@@ -235,7 +252,19 @@ export class LegalIntake {
   if(!await this.current(first))return;
   if(draft)saved.pending=draft.staged;
   await this.receipts.put(id,saved);
-  if(!await this.deliver(first,body,draft))return;
+  try{
+   if(!await this.deliver(first,body,draft))return;
+  }catch(e){
+   if(!draft||e.message!=='WRITE_NOT_CONFIRMED'||!await this.current(first))throw e;
+   // If the card rejected the whole attachment update, retain the original
+   // verified report and a clear fallback for the reviewer. Never retry an
+   // ambiguous file write after a concurrent user change.
+   body=unavailable+'\n\n'+body.split('\n\n').slice(1).join('\n\n');
+   draft=null;
+   await this.receipts.put(id,{key:first.key,attempt,result:hash(cardText(body))});
+   if(!await this.deliver(first,body))return;
+   this.log({event:'draft_write_rejected',itemId:id});
+  }
   if(draft){
    const file=await this.drafts.confirm(first.item,draft.staged);
    await this.receipts.put(id,{key:saved.key,attempt,result:saved.result,fileId:file});
