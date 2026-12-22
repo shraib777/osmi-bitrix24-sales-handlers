@@ -4,6 +4,7 @@ import {join} from 'node:path';
 import {P,requestIssues} from './legal-policy.mjs';
 import {cancellationRequested} from './legal-email.mjs';
 import {extractForIntake} from './legal-astra.mjs';
+import {draftField,fileId,unavailable,digest,scopeObservations,contactSheet} from './legal-word.mjs';
 import {readAttachment} from './legal-intake-files.mjs';
 
 export const output=P+'AI_ANALYSIS';
@@ -48,8 +49,7 @@ export function receiptStore(dir){
  };
 }
 
-function render(r,request,found,files,warnings,rules){
- const reviewData=rules.reviewEvidence(r,request,found,rules);
+function render(r,request,found,files,warnings,rules,reviewData=rules.reviewEvidence(r,request,found,rules)){
  const {labels,questions,stops,checks}=reviewData;
  const evidence=[],seen=new Set();
  for(const o of reviewData.rows){
@@ -84,9 +84,9 @@ function managerFeed(item,rows){
    .filter(r=>r.text&&!/\[legal-[^\]]+\]/i.test(r.text));
 }
 export class LegalIntake {
- constructor({api,controls,lease,rules,receipts,infer=extractForIntake,parse=readAttachment,now=Date.now,
+ constructor({api,controls,lease,rules,drafts,receipts,infer=extractForIntake,parse=readAttachment,now=Date.now,
               allowed=new Set(),minId=1,log=()=>{},stopped=()=>false}){
-  Object.assign(this,{api,controls,lease,rules,receipts,infer,parse,now,allowed,minId,log,stopped});
+  Object.assign(this,{api,controls,lease,rules,drafts,receipts,infer,parse,now,allowed,minId,log,stopped});
   this.pending=new Map();
  }
  async snapshot(id){
@@ -101,7 +101,7 @@ export class LegalIntake {
  async current(first){
   const latest=await this.snapshot(first.item.id);
   return latest&&first.key===latest.key&&Number(first.item.stageId)===Number(latest.item.stageId)&&
-    cardText(first.item[output])===cardText(latest.item[output])?latest:null;
+    fileId(first.item)===fileId(latest.item)&&cardText(first.item[output])===cardText(latest.item[output])?latest:null;
  }
  async analyze(first){
   const {item,feed}=first, files=sourceFiles(item), documents=[],warnings=[];
@@ -131,16 +131,34 @@ export class LegalIntake {
     return 'Объём источников превышает лимит разбора. Проверьте исходные материалы целиком.';
   if(!await this.current(first))return;
   const answer=await this.infer(request.context);
-  const observations=this.rules.verifyExtraction(request,answer.result);
-  return render(r,request,observations,documents,warnings,this.rules);
+  const observations=scopeObservations(r,this.rules.verifyExtraction(request,answer.result));
+  const sheet=this.drafts&&contactSheet(x,this.rules,warnings);
+  const target=sheet?.analysis||r;
+  const reviewed=this.rules.reviewEvidence(target,request,observations,this.rules);
+  if(sheet)reviewed.checks.push('Реквизиты взяты из отдельной карточки контрагента. Сверьте банк, адрес и полномочия подписанта по оригиналу.');
+  const body=render(target,request,observations,documents,warnings,this.rules,reviewed);
+  if(!this.drafts)return body;
+  let draft;
+  try{
+   draft=await this.drafts.make(first,sheet?.input||x,target,reviewed,this.rules,warnings);
+   if(draft.bytes){
+    if(!await this.current(first))return;
+    draft.staged=await this.drafts.stage(first,draft);
+   }
+  }catch{this.log({event:'draft_unavailable',itemId:item.id});draft={message:unavailable}}
+  return {body:draft.message+'\n\n'+body,draft:draft.bytes?draft:null};
  }
- async deliver(first,body){
+ async deliver(first,body,draft){
   const id=first.item.id;
   await this.lease.assert();
   if(!await this.current(first)||this.stopped())return false;
-  try{await this.api.updateItem(id,{[output]:body})}catch{/* Read back even after a timeout. */}
+  const fields={[output]:body};
+  if(draft)fields[draftField]=[draft.filename,draft.bytes.toString('base64')];
+  else if(fileId(first.item))fields[draftField]='';
+  try{await this.api.updateItem(id,fields)}catch{/* Read back even after a timeout. */}
   const read=await this.api.getItem(id);
-  if(cardText(read[output])!==cardText(body))throw Error('WRITE_NOT_CONFIRMED');
+  if(cardText(read[output])!==cardText(body)||(!draft&&fileId(read)))throw Error('WRITE_NOT_CONFIRMED');
+  first.item[draftField]=read[draftField];
   return true;
  }
  async handoff(first){
@@ -165,7 +183,30 @@ export class LegalIntake {
   const record=await this.receipts.get(id);
   let state=record?.key===first.key?record:{key:first.key,attempt:0};
   const existing=cardText(first.item[output]);
-  if(state.result&&state.result===hash(existing)){
+  const visible=fileId(first.item);
+  // A successful update can outlive the HTTP response. Confirm the exact
+  // document before handoff, even after a restart in the middle of a write.
+  if(record?.pending&&this.drafts&&record.result===hash(existing)&&visible){
+    if(record.key!==first.key){
+     if(digest((await this.api.download(refs(first.item[draftField])[0])).bytes)!==record.pending.sha)return;
+     record.fileId=visible;
+    }else{
+     const file=await this.drafts.confirm(first.item,record.pending);
+     await this.receipts.put(id,{key:first.key,attempt:record.attempt,result:record.result,fileId:file});
+     await this.handoff(first);return;
+    }
+  }
+  if(visible&&record?.fileId!==visible){this.log({event:'draft_manual_edit',itemId:id});return}
+  if(state.result&&state.result===hash(existing)&&!state.pending){
+    if((state.fileId||'')!==visible)return;
+    await this.handoff(first);return;
+  }
+  if(state.pending&&state.result===hash(existing)&&!visible){
+    // A partial update must never claim a nonexistent draft.
+    const corrected=unavailable+'\n\n'+existing.split('\n\n').slice(1).join('\n\n');
+    if(!await this.deliver(first,corrected))return;
+    first.item[output]=corrected;
+    await this.receipts.put(id,{key:first.key,attempt:state.attempt,result:hash(corrected)});
     await this.handoff(first);return;
   }
   if(state.retryAt>this.now())return;
@@ -173,15 +214,17 @@ export class LegalIntake {
     // Do not overwrite a manual correction.
     this.log({event:'intake_manual_edit',itemId:id});return;
   }
-  if(existing&&record?.key!==first.key&&existing!==stale){
+  if((existing||visible)&&record?.key!==first.key&&existing!==stale){
     if(!await this.deliver(first,stale))return;
     first.item[output]=stale;
   }
   const attempt=state.attempt+1;
   await this.receipts.put(id,{key:first.key,attempt,retryAt:this.now()+210000});
-  let body;
+  let body,draft;
   try{
-    body=attempt>3?failed:await this.analyze(first);
+    const answer=attempt>3?failed:await this.analyze(first);
+    if(answer&&typeof answer==='object')({body,draft}=answer);
+    else body=answer;
     if(!body)return;
   }catch(e){
     this.log({event:'intake_retry',itemId:id,attempt,reason:['INVALID_RESPONSE','PROVIDER','INVALID_INPUT'].includes(e.message)?e.message:'PROCESSING'});
@@ -190,8 +233,14 @@ export class LegalIntake {
   }
   const saved={key:first.key,attempt,result:hash(cardText(body))};
   if(!await this.current(first))return;
+  if(draft)saved.pending=draft.staged;
   await this.receipts.put(id,saved);
-  if(!await this.deliver(first,body))return;
+  if(!await this.deliver(first,body,draft))return;
+  if(draft){
+   const file=await this.drafts.confirm(first.item,draft.staged);
+   await this.receipts.put(id,{key:saved.key,attempt,result:saved.result,fileId:file});
+   this.log({event:'draft_verified',itemId:id,form:draft.kind});
+  }
   this.log({event:body===failed?'intake_manual_review':'intake_saved',itemId:id,attempt});
   first.item[output]=body;
   await this.handoff(first);

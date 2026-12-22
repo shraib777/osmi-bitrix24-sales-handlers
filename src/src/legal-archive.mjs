@@ -1,5 +1,6 @@
 import {ArchiveRequestQueue,ArchiveReadScope} from './legal-archive-io.mjs';
 import {buildErrorMessage,safeErrorOperation,safeErrorCause,classifyBitrixFailure} from './legal-error-message.mjs';
+import {ReviewDrafts,pairDraft,draftField} from './legal-word.mjs';
 import {LegalIntake,loadRules,receiptStore} from './legal-intake.mjs';
 import {LegalControlWatcher} from './legal-control-watch.mjs';
 import {LegalEmailWorker,createSmtpEmailTransport,cancellationRequested} from './legal-email.mjs';
@@ -50,7 +51,7 @@ export function nativeLegalContext(item){
 }
 const sourceIds = item => Object.fromEntries(Object.keys(SOURCE_FIELDS).map(k => [k, fileRefs(item[P + k]).map(f => String(f.id))]));
 const fingerprint = item => sha(stable({ context: packageContext(item), sources: sourceIds(item), stage: Number(item.stageId) }));
-const observation = item => sha(stable({ input: fingerprint(item),
+const observation = item => sha(stable({draft:fileRefs(item[draftField]).map(x=>String(x.id)), input: fingerprint(item),
   histories: ['PROJECT_HISTORY', 'PACKAGE_HISTORY'].map(k => fileRefs(item[P + k]).map(f => String(f.id))),
   snapshots: ['CLIENT_DOCUMENT', 'PACKAGE_DOCUMENTS', 'SNAPSHOT_INVOICE', 'SNAPSHOT_ACT'].map(k => fileRefs(item[P + k]).map(f => String(f.id))),
   keys: ['VERSION_KEY', 'PACKAGE_VERSION_KEY', 'PROJECT_SOURCE_ID', 'CONTRACT_SOURCE_ID', 'INVOICE_SOURCE_ID', 'ACT_SOURCE_ID'].map(k => item[P + k]),
@@ -459,6 +460,11 @@ export class LegalArchiver {
       records.set(`${slot}:${file.id}`, await this.history(item, slot, file, folder, historyView));
       if(shouldYield())return{yielded:true};
     }
+    if(item[draftField]){
+      for(const r of records.values())if(r.slot==='LEGAL_PROJECT'){
+        await pairDraft(this.store,this.lease,item,folder,r);
+      }
+    }
     const spec = checkpointSpec === undefined ? checkpointFor(item) : checkpointSpec;
     if (spec) await this.checkpoint(item, folder, spec, records);
     const after = await this.api.getItem(item.id);
@@ -815,7 +821,9 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
         const minId=Number(env.LEGAL_INTAKE_MIN_ID);
         if(!Number.isSafeInteger(minId)||minId<1||!env.LEGAL_OPENAI_API_KEY||!cancellationEnabled)throw Error('Configuration');
         const rules=await loadRules();
-        intake=new LegalIntake({api,controls,lease,rules,receipts:receiptStore('/var/data/legal-intake'),
+        const {ndaValue}=await import('../../.intake-rules/nda.mjs');
+        const drafts=env.LEGAL_WORD_DISABLED==='true'?null:new ReviewDrafts(store,lease,ndaValue);
+        intake=new LegalIntake({api,controls,lease,rules,drafts,receipts:receiptStore('/var/data/legal-intake'),
           minId,allowed:allow,log,stopped:()=>stopped});
         log({event:'intake_ready'});
       }
