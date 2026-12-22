@@ -250,10 +250,16 @@ export async function pairDraft(store,lease,item,folder,record){
  if(ai.itemId!==String(item.id)||ai.fileId!==id||String(ai.folder)!==String(folder)||ai.context!==inputDigest(item)||
     !/^[a-f0-9]{64}$/.test(ai.sha)||!/^\d+$/.test(ai.blobId))return;
  const name='pair-'+id+'-'+record.sourceId+'.json';
- if(await store.find(folder,name))return;
+ const existing=await store.find(folder,name);
+ if(existing){
+  const saved=await store.readJson(existing);
+  return saved.typeId===57&&saved.itemId===String(item.id)&&saved.draft?.sha256===ai.sha&&
+    saved.draft.sourceId===id&&saved.review?.sha256===record.sha256&&saved.review.sourceId===record.sourceId;
+ }
  const blob=await store.metadata(ai.blobId);
  if(String(blob.PARENT_ID)!==String(folder)||digest((await store.read(blob)).bytes)!==ai.sha)throw Error('DRAFT_PAIR_MISMATCH');
  await lease.assert();
  await store.putJson(folder,name,{schema:1,typeId:57,itemId:String(item.id),input:ai.input,template:ai.template,
    draft:{sourceId:id,sha256:ai.sha,blobId:ai.blobId},review:{sourceId:record.sourceId,sha256:record.sha256,blobId:record.blobId},trainingAllowed:false});
+ return true;
 }

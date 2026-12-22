@@ -1,6 +1,6 @@
 import {ArchiveRequestQueue,ArchiveReadScope} from './legal-archive-io.mjs';
 import {buildErrorMessage,safeErrorOperation,safeErrorCause,classifyBitrixFailure} from './legal-error-message.mjs';
-import {ReviewDrafts,pairDraft,draftField} from './legal-word.mjs';
+import {ReviewDrafts,pairDraft,draftField,fileId as aiFileId} from './legal-word.mjs';
 import {LegalIntake,loadRules,receiptStore} from './legal-intake.mjs';
 import {LegalControlWatcher} from './legal-control-watch.mjs';
 import {LegalEmailWorker,createSmtpEmailTransport,cancellationRequested} from './legal-email.mjs';
@@ -338,6 +338,28 @@ export class LegalArchiver {
     const data = (await this.store.read(blob)).bytes;
     if (sha(data) !== record.sha256) throw new ArchiveError('ARCHIVE_HASH_MISMATCH');
     return { ...record, bytes: data };
+  }
+  // A review can arrive well before the next full archive scan. Reuse
+  // the same immutable record and never touch RPA approval or history fields.
+  async captureReview(item,input){
+    const id=aiFileId(item),project=fileRefs(item[P+'LEGAL_PROJECT']);
+    if(!id||project.length!==1||Number(item.typeId)!==TYPE_ID||![311,313].includes(Number(item.stageId)))return false;
+    return this.store.scoped(async()=>{
+      const folder=await this.store.find(this.store.root,'rpa-57-item-'+item.id);
+      if(!folder||folder.TYPE!=='folder'||String(folder.PARENT_ID)!==this.store.root)return false;
+      const receipt=await this.store.find(folder.ID,'ai-'+id+'.json');
+      if(!receipt||(await this.store.readJson(receipt)).input!==input)return false;
+      const fresh=async()=>{
+        const current=await this.api.getItem(item.id);
+        return String(current.id)===String(item.id)&&Number(current.typeId)===TYPE_ID&&
+          !Number(current[P+'CANCELLED_COMMAND_ID'])&&Number(current.stageId)===Number(item.stageId)&&
+          aiFileId(current)===id&&fingerprint(current)===fingerprint(item);
+      };
+      if(!await fresh())return false;
+      const record=await this.record(item,'LEGAL_PROJECT',project[0],String(folder.ID));
+      if(!await fresh())return false;
+      return pairDraft(this.store,this.lease,item,String(folder.ID),record);
+    });
   }
   async history(item, slot, file, folder, observedItem) {
     const record = await this.record(item, slot, file, folder);
@@ -823,7 +845,8 @@ export function startLegalArchiveFromEnv(env = process.env, { logger = console.l
         const rules=await loadRules();
         const {ndaValue}=await import('../../.intake-rules/nda.mjs');
         const drafts=env.LEGAL_WORD_DISABLED==='true'?null:new ReviewDrafts(store,lease,ndaValue);
-        intake=new LegalIntake({api,controls,lease,rules,drafts,receipts:receiptStore('/var/data/legal-intake'),
+        const captureReview=(item,input)=>locked(item.id,()=>archiver.captureReview(item,input));
+        intake=new LegalIntake({api,controls,lease,rules,drafts,captureReview,receipts:receiptStore('/var/data/legal-intake'),
           minId,allowed:allow,log,stopped:()=>stopped});
         log({event:'intake_ready'});
       }
