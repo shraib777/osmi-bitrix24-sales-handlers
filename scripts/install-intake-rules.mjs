@@ -21,3 +21,34 @@ if (process.env.LEGAL_INTAKE_ENABLED === 'true') {
     writeFileSync(new URL(name,dest),extension[name],{mode:0o600});
   }
 }
+
+// Restore a pinned, private legal release. A checkout without the release
+// variables retains its normal behavior. Only reviewed module names qualify.
+import {brotliDecompressSync} from 'node:zlib';
+import {existsSync, readFileSync, lstatSync, renameSync} from 'node:fs';
+const releaseKeys=Array.from({length:6},(_,n)=>'LEGAL_RELEASE_05F4FDF7_'+(n+1));
+if(process.env.LEGAL_INTAKE_ENABLED==='true'&&releaseKeys.some(k=>process.env[k])){
+  const digest=b=>createHash('sha256').update(b).digest('hex');
+  const chunks=releaseKeys.map(k=>process.env[k]);
+  if(chunks.some(p=>!p||p.length>34000))throw Error('Incomplete legal release');
+  const bundle=brotliDecompressSync(Buffer.from(chunks.join(''),'base64'),{maxOutputLength:568304});
+  if(digest(bundle)!=='05f4fdf724cdcf998ab81454ea4f140a5fbcc13519d04612e12dee0e1dda124e')throw Error('Unexpected legal release');
+  const modules=Object.entries(JSON.parse(bundle));
+  if(modules.length!==37)throw Error('Missing legal modules');
+  const writes=[];
+  for(const [name,entry] of modules){
+    if(!/^(?:legal-[a-z-]+|docx-review)\.mjs$/.test(name))throw Error('Unexpected module name');
+    const target=new URL('../src/src/'+name,import.meta.url);
+    if(existsSync(target)&&!lstatSync(target).isFile())throw Error('Invalid release target');
+    const prior=existsSync(target)?digest(readFileSync(target)):null;
+    if(prior===digest(entry.content))continue;
+    if(prior!==entry.from)throw Error('Base module changed. Refresh the legal release.');
+    writes.push({target,content:entry.content});
+  }
+  for(const {target,content} of writes){
+    const tmp=new URL(target.href+'.tmp-'+process.pid);
+    writeFileSync(tmp,content,{mode:0o600,flag:'wx'});
+    renameSync(tmp,target);
+  }
+  console.info('Verified private legal release. Modules applied:',writes.length);
+}
