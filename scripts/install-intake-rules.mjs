@@ -26,13 +26,13 @@ if (process.env.LEGAL_INTAKE_ENABLED === 'true') {
 // variables retains its normal behavior. Only reviewed module names qualify.
 import {brotliDecompressSync} from 'node:zlib';
 import {existsSync, readFileSync, lstatSync, renameSync} from 'node:fs';
-const releaseKeys=Array.from({length:6},(_,n)=>'LEGAL_RELEASE_82E68F23_'+(n+1));
+const releaseKeys=Array.from({length:6},(_,n)=>'LEGAL_RELEASE_CE26D05E_'+(n+1));
 if(process.env.LEGAL_INTAKE_ENABLED==='true'){
   const digest=b=>createHash('sha256').update(b).digest('hex');
   const chunks=releaseKeys.map(k=>process.env[k]);
   if(chunks.some(p=>!p||p.length>34000))throw Error('Incomplete legal release');
-  const bundle=brotliDecompressSync(Buffer.from(chunks.join(''),'base64'),{maxOutputLength:598291});
-  if(digest(bundle)!=='82e68f230b272d3bec81b943beff22f127d9494d982d0773f893b44e60811753')throw Error('Unexpected legal release');
+  const bundle=brotliDecompressSync(Buffer.from(chunks.join(''),'base64'),{maxOutputLength:598863});
+  if(digest(bundle)!=='ce26d05e5bb8d71aaee369313df08c737102f87669281487d37e1b1285b6b163')throw Error('Unexpected legal release');
   const modules=Object.entries(JSON.parse(bundle));
   if(modules.length!==39)throw Error('Missing legal modules');
   const writes=[];
