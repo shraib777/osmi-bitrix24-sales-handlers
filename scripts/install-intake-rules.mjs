@@ -33,10 +33,10 @@ if(process.env.LEGAL_INTAKE_ENABLED==='true'){
   if(chunks.some(p=>!p||p.length>34000))throw Error('Incomplete legal release');
   const base=brotliDecompressSync(Buffer.from(chunks.join(''),'base64'),{maxOutputLength:706246});
   if(digest(base)!=='d971c59df9acf4b0e2828aa83748c1468c5598055b83fbe8bf0a647050d630c0')throw Error('Unexpected base legal release');
-  const parts=Array.from({length:7},(_,n)=>process.env['LEGAL_RELEASE_09CAF6C8_'+(n+1)]);
+  const parts=Array.from({length:3},(_,n)=>process.env['LEGAL_RELEASE_AE222981_'+(n+1)]);
   if(parts.some(p=>!p||p.length>4096))throw Error('Incomplete legal update');
-  const delta=brotliDecompressSync(Buffer.from(parts.join(''),'base64'),{maxOutputLength:5103});
-  if(digest(delta)!=='7f0a634cae2dbe1af887a6d9f6c30a952de5b9d9a7698c5f4ca431ec6512c4db')throw Error('Unexpected legal update');
+  const delta=brotliDecompressSync(Buffer.from(parts.join(''),'base64'),{maxOutputLength:20684});
+  if(digest(delta)!=='e27b3f91495e74ffb86f9c6cc968b1c1efded1cc8472d9f548fed9f022c325b8')throw Error('Unexpected legal update');
   const source=base.toString('utf8'),result=[];
   let start=0;
   for(const [a,b,text] of JSON.parse(delta)){
@@ -45,7 +45,7 @@ if(process.env.LEGAL_INTAKE_ENABLED==='true'){
     start=b;
   }
   const bundle=Buffer.from(result.join('')+source.slice(start));
-  if(digest(bundle)!=='09caf6c8ee7bb0887e24faf679e2d6a85fdb2021a781c89f9ae6d66f90a71e69')throw Error('Unexpected legal release');
+  if(digest(bundle)!=='ae22298193eb9b737099b02ffbe6584444283661f263e32207d3b63fa179189f')throw Error('Unexpected legal release');
   const modules=Object.entries(JSON.parse(bundle));
   if(modules.length!==50)throw Error('Missing legal modules');
   const writes=[];
