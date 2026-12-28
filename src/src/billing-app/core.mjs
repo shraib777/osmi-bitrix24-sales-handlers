@@ -2,14 +2,20 @@ export const P='UF_RPA_57_';
 export const TYPE_ID=57;
 export const STAGES=[325,327,345,337,339,315];
 const CONTRACTS=[2403,2405,2407,2409,2411,2415];
+// Browser-side mirror of the archive's version context. A policy marker is
+// part of the digest, never an alternative to either stored approval key.
+const exactId=(v,id)=>v===id||v===String(id);
+const directorRequest=i=>exactId(i.typeId,57)&&exactId(i.createdBy,1)&&
+ [2401,...CONTRACTS,2413].some(t=>exactId(i[P+'DOCUMENT_TYPE'],t));
 const BILLING={invoice:2417,act:2419,both:2421};
+const TASKS={invoice:'Выставить счёт',act:'Подготовить акт',both:'Выставить счёт и подготовить акт'};
 const LABELS={invoice:'Счёт',act:'Акт',both:'Счёт + акт'};
 export function assertSource(item,user){
  if(!item||Number(item.typeId)!==57||!Number.isInteger(Number(item.id))||Number(item.id)<1)throw Error('Заявка договора не найдена.');
  if(!Number.isInteger(Number(user?.ID))||Number(user.ID)<1)throw Error('Не определён текущий сотрудник.');
  if(!CONTRACTS.includes(Number(item[P+'DOCUMENT_TYPE'])))throw Error('Выберите договор или допсоглашение.');
  const key=item[P+'VERSION_KEY'];
- if(!STAGES.includes(Number(item.stageId))||!key||item[P+'HEAD_APPROVED_KEY']!==key||item[P+'CLIENT_APPROVED_KEY']!==key)throw Error('Сначала согласуйте текущую версию договора с клиентом и руководителем.');
+ if(!STAGES.includes(Number(item.stageId))||!key||item[P+'HEAD_APPROVED_KEY']!==key||item[P+'CLIENT_APPROVED_KEY']!==key)throw Error(directorRequest(item)?'Нужны проверенная версия договора и согласие клиента на эту версию.':'Сначала согласуйте текущую версию договора с клиентом и руководителем.');
  if(!item[P+'COUNTERPARTY_NAME']||!item[P+'CLIENT_EMAIL'])throw Error('В договорной заявке отсутствуют контрагент или контакт клиента.');
 }
 const text=(v,label,max)=>{const s=String(v??'').trim();if(!s||s.length>max)throw Error('Укажите '+label+'.');return s;};
@@ -17,16 +23,24 @@ function date(v){const s=String(v||'');if(!s)return ''; if(!/^\d{4}-\d{2}-\d{2}$
 const stable=v=>Array.isArray(v)?`[${v.map(stable).join(',')}]`:v&&typeof v==='object'?`{${Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+stable(v[k])).join(',')}}`:JSON.stringify(v??null);
 export function checkpointText(item){
  const slots=['DOCUMENT_TYPE','OTHER_TITLE','COUNTERPARTY_NAME','CLIENT_EMAIL','REQUEST_TEXT','DUE_DATE','PROJECT_URL','CONTRACT_URL'];
- const refs=v=>(Array.isArray(v)?v:[v]).filter(f=>f&&typeof f==='object'&&f.id);
- const source=refs(item[P+'LEGAL_PROJECT'])[0];if(!source)throw Error('Отсутствует согласованный исходный проект.');
- return stable({sources:[String(source.id)],context:{...Object.fromEntries(slots.map(k=>[k,item[P+k]??null])),SOURCE_FILES:refs(item[P+'SOURCE_FILES']).map(f=>String(f.id)),BASE_CONTRACT_FILE:refs(item[P+'BASE_CONTRACT_FILE']).map(f=>String(f.id))}});
+ const refs=v=>(Array.isArray(v)?v:[v]).filter(f=>f&&typeof f==='object'&&/^\d+$/.test(String(f.id))&&Number(f.id)>0);
+ const sources=refs(item[P+'LEGAL_PROJECT']);if(sources.length!==1)throw Error('Нужен один согласованный исходный проект.');
+ const raw=item[P+'EXTRA_TYPES'],setKey=item[P+'SET_KEY'];
+ const extra=(Array.isArray(raw)?raw:[raw]).filter(v=>v!=null&&v!==false&&v!=='').map(String).sort();
+ return stable({sources:[String(sources[0].id)],context:{
+  ...Object.fromEntries(slots.map(k=>[k,item[P+k]??null])),
+  ...(directorRequest(item)?{headRequirement:'not_required_creator_1'}:{}),
+  ...(extra.length||setKey?{EXTRA_TYPES:extra,SET_KEY:setKey||''}:{}),
+  SOURCE_FILES:refs(item[P+'SOURCE_FILES']).map(f=>String(f.id)),
+  BASE_CONTRACT_FILE:refs(item[P+'BASE_CONTRACT_FILE']).map(f=>String(f.id))
+ }});
 }
 async function assertCurrentVersion(item){const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(checkpointText(item)));const key=Array.from(new Uint8Array(bytes),v=>v.toString(16).padStart(2,'0')).join('');if(key!==item[P+'VERSION_KEY'])throw Error('Данные договора изменились после согласования. Требуется повторная проверка.');}
 export const sourceKey=i=>JSON.stringify([i.id,i.stageId,...['VERSION_KEY','HEAD_APPROVED_KEY','CLIENT_APPROVED_KEY','COUNTERPARTY_NAME','CLIENT_EMAIL','CONTRACT_EMAIL','PROJECT_URL','SIGNING_CHANNEL'].map(k=>i[P+k]??'')]);
 export function childFields(parent,user,form,requestKey){
- assertSource(parent,user);if(!BILLING[form.kind])throw Error('Выберите счёт, акт или оба документа.');
+ assertSource(parent,user);if(!Object.hasOwn(BILLING,form.kind))throw Error('Выберите счёт, акт или оба документа.');
  if(!/^[a-f0-9-]{36}$/.test(requestKey))throw Error('Не определён идентификатор запроса.');
- const amount=text(form.amount,'сумму и валюту',120),period=text(form.period,'период или основание',200),task=text(form.task,'задачу',3000);
+ const amount=text(form.amount,'сумму и валюту',120),period=text(form.period,'период или основание',200),task=text(String(form.task??'').trim()||TASKS[form.kind],'комментарий длиной до 3 000 символов',3000);
  return{[P+'NAME']:`${LABELS[form.kind]} — ${parent[P+'COUNTERPARTY_NAME']}`.slice(0,255),[P+'DOCUMENT_TYPE']:String(BILLING[form.kind]),[P+'COUNTERPARTY_NAME']:parent[P+'COUNTERPARTY_NAME'],[P+'CLIENT_EMAIL']:parent[P+'CLIENT_EMAIL'],[P+'CONTRACT_EMAIL']:parent[P+'CONTRACT_EMAIL']||'',[P+'PROJECT_URL']:parent[P+'PROJECT_URL']||'',[P+'CONTRACT_URL']:`https://myosminozhka.bitrix24.ru/rpa/item/57/${parent.id}/`,[P+'SIGNING_CHANNEL']:String(parent[P+'SIGNING_CHANNEL']||''),[P+'REQUEST_TEXT']:`Сумма: ${amount}\nПериод / основание: ${period}\nЗадача: ${task}`,[P+'DUE_DATE']:date(form.dueDate),[P+'PARENT_REQUEST_ID']:String(parent.id),[P+'PARENT_APPROVED_VERSION']:parent[P+'VERSION_KEY'],[P+'BILLING_REQUEST_KEY']:requestKey};
 }
 export class LinkedBilling{
