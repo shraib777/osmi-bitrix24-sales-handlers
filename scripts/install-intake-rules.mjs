@@ -40,12 +40,12 @@ if (process.env.LEGAL_INTAKE_ENABLED === 'true') {
   if(digest(changes)!=='efec9a600f96f18358f6e6159de7dcdd4ff790cb43bebcede3f3bfa694cd96fe')throw Error('Unexpected rule update');
   const all=patched([bytes,review,bundle].join('\n'),changes);
   if(digest(all)!=='9a957480f51c8abfd552ced4173c29989fe34edfe014446765618fef4d62b71e')throw Error('Unexpected combined release');
-  const overlay=Array.from({length:8},(_,n)=>process.env['LEGAL_RELEASE_E30E75C5_'+(n+1)]);
+  const overlay=Array.from({length:8},(_,n)=>process.env['LEGAL_RELEASE_FDDB5CAF_'+(n+1)]);
   if(overlay.some(p=>!p||p.length>4096))throw Error('Missing private update');
-  const patch=brotliDecompressSync(Buffer.from(overlay.join(''),'base64'),{maxOutputLength:92777});
-  if(digest(patch)!=='cf90e04badb8f89466763f6b3d18a735d155b261baa0b0fde9bfe7c3485e82de')throw Error('Private update hash mismatch');
+  const patch=brotliDecompressSync(Buffer.from(overlay.join(''),'base64'),{maxOutputLength:102257});
+  if(digest(patch)!=='e4db5e1f964cb63fba4610fc77bc0df67f8bbf7ced16a91a682c407f8501eb75')throw Error('Private update hash mismatch');
   const current=patched(all,patch);
-  if(digest(current)!=='e30e75c5c1528c87fb88f524f8f49853c4545afdbf1375a4104ef40adcf5dd40')throw Error('Combined release hash mismatch');
+  if(digest(current)!=='fddb5caf9e82cffc5bca49118f68da57b6d3ed89abc23231f8194c10a7f2fbc4')throw Error('Combined release hash mismatch');
   const [files,extension,release]=current.split('\n').map(s=>JSON.parse(s));
   const modules=Object.entries(release);
   if(modules.length!==54)throw Error('Missing legal modules');
