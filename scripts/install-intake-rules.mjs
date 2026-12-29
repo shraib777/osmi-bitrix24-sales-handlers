@@ -74,3 +74,22 @@ if (process.env.LEGAL_INTAKE_ENABLED === 'true') {
   }
   console.info('Verified private legal release. Modules applied:',writes.length);
 }
+
+if(process.env.OSMI_ADDON_ENABLED==='true'){
+ const {createHash}=await import('node:crypto');
+ const {brotliDecompressSync}=await import('node:zlib');
+ const {mkdirSync,writeFileSync,lstatSync,readFileSync,existsSync}=await import('node:fs');
+ const parts=["OSMI_EXT_9C43F808_1","OSMI_EXT_9C43F808_2"].map(n=>process.env[n]);
+ if(!parts.every(x=>typeof x==='string'&&x.length>0&&x.length<=3500))throw Error('Missing private modules');
+ const body=brotliDecompressSync(Buffer.from(parts.join(''),'base64'),{maxOutputLength:11642});
+ if(createHash('sha256').update(body).digest('hex')!=='9c43f808f068b789d24294bf9764fca1ba6ab9725953c711a46ea8de213f585e')throw Error('Wrong private modules');
+ const modules=JSON.parse(body),names=["index.mjs","module1.mjs","module2.mjs","module3.mjs"];
+ const dir=new URL('../src/src/.extension/',import.meta.url);
+ if(!existsSync(dir))mkdirSync(dir,{mode:0o700});
+ if(!lstatSync(dir).isDirectory())throw Error('Unsafe release target');
+ for(let i=0;i<names.length;i++){
+  const p=new URL(names[i],dir);
+  if(!existsSync(p))writeFileSync(p,modules[i],{flag:'wx',mode:0o600});
+  if(!lstatSync(p).isFile()||readFileSync(p,'utf8')!==modules[i])throw Error('Check private release');
+ }
+}

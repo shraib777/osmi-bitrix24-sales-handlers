@@ -19,6 +19,10 @@ import {
 } from './estimate.mjs';
 
 const app = express();
+if(process.env.OSMI_ADDON_ENABLED==='true'){
+ const {mount}=await import('./.extension/index.mjs');
+ mount(app);
+}
 const port = Number(process.env.PORT || 8787);
 const scoringSecret = process.env.SCORING_SECRET || '';
 const dealCategoryId = process.env.BITRIX24_DEAL_CATEGORY_ID ?? '0';
